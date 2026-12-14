@@ -503,8 +503,23 @@ function Invoke-WinOptMain {
         Show-WinOptHeader -ModeLabel $modeLabel
 
         if (-not $DryRun -and -not $Check -and -not $Bench -and -not (Test-WinOptIsAdmin)) {
-            Write-UiLine ("  $(Get-UiStyle 'Red')Administrator privileges required. Run via trim.cmd or use --dry-run / --check / --bench.$(Get-UiStyle 'Reset')")
-            return 2
+            if ($Yes) {
+                Write-UiLine ("  $(Get-UiStyle 'Red')Administrator privileges required. Run as Administrator or use --dry-run / --check / --bench.$(Get-UiStyle 'Reset')")
+                return 2
+            }
+            Write-UiLine ("  $(Get-UiStyle 'Accent')Requesting Administrator privileges (UAC)...$(Get-UiStyle 'Reset')")
+            try {
+                $argList = if ($PSCommandPath) {
+                    @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"")
+                } else {
+                    @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', "irm 'https://raw.githubusercontent.com/patricklfds/trim/main/dist/trim.ps1' | iex")
+                }
+                Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList $argList -Verb RunAs
+                return 0
+            } catch {
+                Write-UiLine ("  $(Get-UiStyle 'Red')UAC elevation cancelled or failed: $($_.Exception.Message)$(Get-UiStyle 'Reset')")
+                return 2
+            }
         }
 
         if (-not (Enter-WinOptMutex)) {
@@ -687,8 +702,10 @@ function Invoke-WinOptMain {
     }
 }
 
-# Entrypoint guard so tests can dot-source the script without auto-running Main
+# Entrypoint guard so tests can dot-source and irm|iex never kills the caller's PowerShell window
 if (-not $env:WINOPT_TEST_MODE) {
     $exitCode = Invoke-WinOptMain
-    exit $exitCode
+    if ($env:TRIM_SELF -or $PSCommandPath) {
+        exit $exitCode
+    }
 }
