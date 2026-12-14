@@ -696,6 +696,15 @@ function Invoke-WinOptMain {
         Show-WinOptExecutiveSummary -Env $envInfo -Results $results.ToArray() -HealthChecks $healthDelta -Advisories $advisories -TotalMs $totalSw.ElapsedMilliseconds -IsDryRun:$DryRun
         Invoke-WinOptInteractiveFooter -ReceiptText $receipt -IsDryRun:$DryRun
         return 0
+    } catch {
+        Restore-WinOptCursor
+        Write-UiLine ''
+        Write-UiLine ("  $(Get-UiStyle 'Red')Unexpected error: $($_.Exception.Message)$(Get-UiStyle 'Reset')")
+        if ($script:UiInteractive -and -not $Yes) {
+            Write-UiLine ("  $(Get-UiStyle 'Muted')Press any key to exit...$(Get-UiStyle 'Reset')")
+            try { [void][Console]::ReadKey($true) } catch {}
+        }
+        return 1
     } finally {
         Restore-WinOptCursor
         Exit-WinOptMutex

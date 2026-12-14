@@ -40,11 +40,11 @@ shift /1
 goto :parse_args
 :args_done
 
-:: 3. UAC self-elevation via PowerShell Start-Process (no deprecated VBScript)
+:: 3. UAC self-elevation via PowerShell Start-Process (no deprecated VBScript, env-safe quoting)
 if "%TRIM_NEED_ADMIN%"=="1" (
     net session >nul 2>&1
     if errorlevel 1 (
-        "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%SystemRoot%\System32\cmd.exe' -ArgumentList '/c','\"\"%TRIM_SELF%\" %TRIM_RAW_ARGS%\"' -Verb RunAs"
+        "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command "if ([string]::IsNullOrWhiteSpace($env:TRIM_RAW_ARGS)) { Start-Process -FilePath $env:TRIM_SELF -Verb RunAs } else { Start-Process -FilePath $env:TRIM_SELF -ArgumentList $env:TRIM_RAW_ARGS -Verb RunAs }"
         exit /b %ERRORLEVEL%
     )
 )
@@ -4044,6 +4044,15 @@ function Invoke-WinOptMain {
         Show-WinOptExecutiveSummary -Env $envInfo -Results $results.ToArray() -HealthChecks $healthDelta -Advisories $advisories -TotalMs $totalSw.ElapsedMilliseconds -IsDryRun:$DryRun
         Invoke-WinOptInteractiveFooter -ReceiptText $receipt -IsDryRun:$DryRun
         return 0
+    } catch {
+        Restore-WinOptCursor
+        Write-UiLine ''
+        Write-UiLine ("  $(Get-UiStyle 'Red')Unexpected error: $($_.Exception.Message)$(Get-UiStyle 'Reset')")
+        if ($script:UiInteractive -and -not $Yes) {
+            Write-UiLine ("  $(Get-UiStyle 'Muted')Press any key to exit...$(Get-UiStyle 'Reset')")
+            try { [void][Console]::ReadKey($true) } catch {}
+        }
+        return 1
     } finally {
         Restore-WinOptCursor
         Exit-WinOptMutex
