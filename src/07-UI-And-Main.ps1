@@ -517,7 +517,8 @@ function Invoke-WinOptMain {
                 Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList $argList -Verb RunAs
                 return 0
             } catch {
-                Write-UiLine ("  $(Get-UiStyle 'Red')UAC elevation cancelled or failed: $($_.Exception.Message)$(Get-UiStyle 'Reset')")
+                Write-UiLine ("  $(Get-UiStyle 'Red')Auto-elevation was blocked ($($_.Exception.Message)).$(Get-UiStyle 'Reset')")
+                Write-UiLine ("  $(Get-UiStyle 'Muted')Open Terminal / PowerShell as Administrator and run the command again.$(Get-UiStyle 'Reset')")
                 return 2
             }
         }
