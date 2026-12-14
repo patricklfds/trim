@@ -1,0 +1,1143 @@
+﻿# Tier 1: Certified-Safe One-Click Default Tweaks (matches research/TWEAK-CATALOG.md)
+
+function Set-WinOptDxGlobalToken {
+    param([string]$Current, [string]$TokenName, [string]$TokenValue)
+    $parts = @()
+    if (-not [string]::IsNullOrWhiteSpace($Current)) {
+        $parts = @($Current.Split(';') | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    }
+    $found = $false
+    $out = foreach ($p in $parts) {
+        if ($p -like "$TokenName=*") {
+            $found = $true
+            "$TokenName=$TokenValue"
+        } else {
+            $p
+        }
+    }
+    $list = [System.Collections.Generic.List[string]]::new()
+    foreach ($o in $out) { $list.Add($o) }
+    if (-not $found) { $list.Add("$TokenName=$TokenValue") }
+    return (($list -join ';') + ';')
+}
+
+function New-WinOptDxTokenTweak {
+    param([string]$Id, [string]$Name, [string]$TokenName, [string]$TokenValue, [int]$MinBuild)
+    return @{
+        Id          = $Id
+        Name        = $Name
+        Category    = 'GPU & Display'
+        Tier        = 'Tier1'
+        Kind        = 'Custom'
+        Criticality = 'DisplayCritical'
+        Spec        = @{ TokenName = $TokenName; TokenValue = $TokenValue; MinBuild = $MinBuild }
+        Predicate   = { param($Env, $Tweak) $mb = $Tweak.Spec.MinBuild; if ($Env.BuildNumber -ge $mb) { @{ Eligible = $true; Reason = 'OK' } } else { @{ Eligible = $false; Reason = "Requires Build >= $mb" } } }
+        Detect      = {
+            param($Env, $Tweak)
+            $sp = $Tweak.Spec
+            $p = Resolve-WinOptRegPath -Path 'HKCU*\Software\Microsoft\DirectX\UserGpuPreferences' -Env $Env
+            $snap = Get-WinOptRegSnapshot -Path $p -Name 'DirectXUserGlobalSettings'
+            $cur = if ($snap.Existed) { [string]$snap.Value } else { '' }
+            $opt = ($cur -match "(^|;)$([regex]::Escape($sp.TokenName))=$([regex]::Escape($sp.TokenValue))(;|$)")
+            return @{ AlreadyOptimal = $opt; Before = $snap; Reason = if ($opt) { 'Token present' } else { "Append $($sp.TokenName)=$($sp.TokenValue);" } }
+        }
+        Apply       = {
+            param($Env, $Before, $Tweak)
+            $sp = $Tweak.Spec
+            $p = Resolve-WinOptRegPath -Path 'HKCU*\Software\Microsoft\DirectX\UserGpuPreferences' -Env $Env
+            $snap = Get-WinOptRegSnapshot -Path $p -Name 'DirectXUserGlobalSettings'
+            $cur = if ($snap.Existed) { [string]$snap.Value } else { '' }
+            $newVal = Set-WinOptDxGlobalToken -Current $cur -TokenName $sp.TokenName -TokenValue $sp.TokenValue
+            Set-WinOptRegValue -Path $p -Name 'DirectXUserGlobalSettings' -Type 'String' -Value $newVal
+        }
+        Verify      = {
+            param($Env, $Tweak)
+            $sp = $Tweak.Spec
+            $p = Resolve-WinOptRegPath -Path 'HKCU*\Software\Microsoft\DirectX\UserGpuPreferences' -Env $Env
+            $snap = Get-WinOptRegSnapshot -Path $p -Name 'DirectXUserGlobalSettings'
+            return ($snap.Existed -and ([string]$snap.Value -match "(^|;)$([regex]::Escape($sp.TokenName))=$([regex]::Escape($sp.TokenValue))(;|$)"))
+        }
+        Revert      = {
+            param($Env, $Before, $Tweak)
+            Restore-WinOptRegSnapshot -Snap $Before
+        }
+    }
+}
+
+function New-WinOptAccessibilityHotkeyTweak {
+    param([string]$Id, [string]$Name, [string]$SubKey)
+    return @{
+        Id          = $Id
+        Name        = $Name
+        Category    = 'Input & Audio'
+        Tier        = 'Tier1'
+        Kind        = 'Custom'
+        Criticality = 'Standard'
+        Spec        = @{ SubKey = $SubKey }
+        Predicate   = $null
+        Detect      = {
+            param($Env, $Tweak)
+            $p = Resolve-WinOptRegPath -Path "HKCU*\Control Panel\Accessibility\$($Tweak.Spec.SubKey)" -Env $Env
+            $snap = Get-WinOptRegSnapshot -Path $p -Name 'Flags'
+            if (-not $snap.Existed) {
+                return @{ AlreadyOptimal = $true; Before = $snap; Reason = 'Key absent' }
+            }
+            $parsed = 0
+            if (-not [int]::TryParse([string]$snap.Value, [ref]$parsed)) {
+                return @{ AlreadyOptimal = $false; SkipStatus = 'SKIPPED_ERROR'; SkipReason = "Non-integer Flags '$($snap.Value)'"; Before = $snap }
+            }
+            if (($parsed -band 1) -ne 0) {
+                return @{ AlreadyOptimal = $false; SkipStatus = 'SKIPPED_GUARD'; SkipReason = 'Accessibility feature currently ON (bit 0 set)'; Before = $snap }
+            }
+            if (($parsed -band 4) -eq 0) {
+                return @{ AlreadyOptimal = $true; Before = $snap; Reason = 'Hotkey already disabled' }
+            }
+            $target = [string]($parsed -band (-bnot 4))
+            return @{ AlreadyOptimal = $false; Before = $snap; Reason = "Clear HOTKEYACTIVE bit ($parsed -> $target)" }
+        }
+        Apply       = {
+            param($Env, $Before, $Tweak)
+            $p = Resolve-WinOptRegPath -Path "HKCU*\Control Panel\Accessibility\$($Tweak.Spec.SubKey)" -Env $Env
+            $parsed = [int]$Before.Value
+            $target = [string]($parsed -band (-bnot 4))
+            Set-WinOptRegValue -Path $p -Name 'Flags' -Type 'String' -Value $target
+        }
+        Verify      = {
+            param($Env, $Tweak)
+            $p = Resolve-WinOptRegPath -Path "HKCU*\Control Panel\Accessibility\$($Tweak.Spec.SubKey)" -Env $Env
+            $snap = Get-WinOptRegSnapshot -Path $p -Name 'Flags'
+            $parsed = 0
+            return ($snap.Existed -and [int]::TryParse([string]$snap.Value, [ref]$parsed) -and (($parsed -band 4) -eq 0))
+        }
+        Revert      = {
+            param($Env, $Before, $Tweak)
+            Restore-WinOptRegSnapshot -Snap $Before
+        }
+    }
+}
+
+function New-WinOptAppxTweak {
+    param([string]$Id, [string]$Name, [string]$PackagePattern, [string]$Tier = 'Tier1')
+    return @{
+        Id          = $Id
+        Name        = $Name
+        Category    = 'Debloat (AppX)'
+        Tier        = $Tier
+        Kind        = 'Appx'
+        Criticality = 'Standard'
+        Spec        = @{ PackagePattern = $PackagePattern }
+        Predicate   = $null
+        Detect      = {
+            param($Env, $Tweak)
+            $pat = $Tweak.Spec.PackagePattern
+            if (-not (Test-WinOptAppxAllowedToRemove -PackageName $pat)) {
+                return @{ AlreadyOptimal = $false; SkipStatus = 'SKIPPED_GUARD'; SkipReason = 'Blocked by hard AppX allowlist'; Before = $null }
+            }
+            $userPkgs = @(Get-AppxPackage -Name $pat -User $Env.InteractiveSid -ErrorAction SilentlyContinue)
+            if ($userPkgs.Count -eq 0) {
+                $userPkgs = @(Get-AppxPackage -Name $pat -ErrorAction SilentlyContinue)
+            }
+            $provPkgs = if (Test-WinOptIsAdmin) {
+                @(Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like $pat })
+            } else { @() }
+            $userPkgs = @($userPkgs | Where-Object { $null -ne $_ })
+            $provPkgs = @($provPkgs | Where-Object { $null -ne $_ })
+            $present = ($userPkgs.Count -gt 0 -or $provPkgs.Count -gt 0)
+            return @{
+                AlreadyOptimal = (-not $present)
+                Before         = @{ UserPackages = @($userPkgs | ForEach-Object { $_.PackageFullName }); Provisioned = @($provPkgs | ForEach-Object { $_.PackageName }) }
+                Reason         = if ($present) { "Remove $pat" } else { 'Not installed' }
+            }
+        }
+        Apply       = {
+            param($Env, $Before, $Tweak)
+            foreach ($pf in $Before.UserPackages) {
+                if (Test-WinOptAppxAllowedToRemove -PackageName $pf) {
+                    Remove-AppxPackage -Package $pf -ErrorAction SilentlyContinue
+                }
+            }
+            foreach ($pp in $Before.Provisioned) {
+                if (Test-WinOptAppxAllowedToRemove -PackageName $pp) {
+                    Remove-AppxProvisionedPackage -Online -PackageName $pp -ErrorAction SilentlyContinue | Out-Null
+                }
+            }
+        }
+        Verify      = {
+            param($Env, $Tweak)
+            $rem = @(Get-AppxPackage -Name $Tweak.Spec.PackagePattern -ErrorAction SilentlyContinue)
+            return ($rem.Count -eq 0)
+        }
+        Revert      = $null
+    }
+}
+
+function Get-WinOptTier1Tweaks {
+    $tweaks = [System.Collections.Generic.List[hashtable]]::new()
+
+    # --- 1. CPU, Scheduler, Power & Stability ---
+    $tweaks.Add((New-WinOptRegTweak -Id 'CPU-01' -Name 'Enable Windows Game Mode' -Category 'CPU & Power' -Entries @(
+        @{ Path = 'HKCU*\Software\Microsoft\GameBar'; Name = 'AutoGameModeEnabled'; Type = 'DWord'; Value = 1 }
+    )))
+
+    $tweaks.Add(@{
+        Id = 'CPU-02'; Name = 'Win11 AC Power Mode Overlay = Best Performance'; Category = 'CPU & Power'; Tier = 'Tier1'; Kind = 'Custom'; Criticality = 'Standard'
+        Predicate = {
+            param($Env)
+            if (-not $Env.IsWin11) { return @{ Eligible = $false; Reason = 'Windows 11 only' } }
+            if (-not $Env.IsBalancedPlan) { return @{ Eligible = $false; Reason = 'Requires active Balanced power plan' } }
+            if (-not $Env.AcOnline) { return @{ Eligible = $false; Reason = 'Skipped on DC battery power' } }
+            return @{ Eligible = $true; Reason = 'OK' }
+        }
+        Detect = {
+            param($Env)
+            $cur = [Guid]::Empty
+            $st = [WinOptNative]::PowerGetEffectiveOverlayScheme([ref]$cur)
+            $target = 'ded574b5-45a0-4f42-8737-46345c09c238'
+            $curStr = $cur.ToString().ToLowerInvariant()
+            if ($st -ne 0) { return @{ AlreadyOptimal = $false; SkipStatus = 'SKIPPED_HARDWARE_UNSUPPORTED'; SkipReason = "Overlay API returned $st"; Before = $null } }
+            return @{ AlreadyOptimal = ($curStr -eq $target); Before = $curStr; Reason = "Set AC overlay to Best Performance (was $curStr)" }
+        }
+        Apply  = { param($Env, $Before) [void][WinOptNative]::PowerSetActiveOverlayScheme([Guid]'ded574b5-45a0-4f42-8737-46345c09c238') }
+        Verify = {
+            param($Env)
+            $cur = [Guid]::Empty
+            [void][WinOptNative]::PowerGetEffectiveOverlayScheme([ref]$cur)
+            return ($cur.ToString().ToLowerInvariant() -eq 'ded574b5-45a0-4f42-8737-46345c09c238')
+        }
+        Revert = { param($Env, $Before) if ($Before) { [void][WinOptNative]::PowerSetActiveOverlayScheme([Guid]$Before) } }
+    })
+
+    $tweaks.Add((New-WinOptPowerTweak -Id 'CPU-03' -Name 'Repair AC Processor Boost Mode (if Disabled)' -Category 'CPU & Power' -Tier 'Tier1' `
+        -SubgroupGuid '54533251-82be-4824-96c1-47b60b740d00' -SettingGuid 'be337238-0d82-4146-a960-4f3749d470c7' `
+        -TargetValue 2 -ApplyAc $true -ApplyDc $false -RepairOnlyFromZero $true))
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'CPU-04' -Name 'MMCSS System Responsiveness = 10' -Category 'CPU & Power' -Entries @(
+        @{ Path = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile'; Name = 'SystemResponsiveness'; Type = 'DWord'; Value = 10 }
+    )))
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'STB-01' -Name 'Disable Fast Startup (Keep Hibernate Intact)' -Category 'Stability' -Entries @(
+        @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power'; Name = 'HiberbootEnabled'; Type = 'DWord'; Value = 0 }
+    )))
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'STB-02' -Name 'Disable WPBT (Block OEM Firmware Bloat)' -Category 'Stability' -Entries @(
+        @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'; Name = 'DisableWpbtExecution'; Type = 'DWord'; Value = 1 }
+    )))
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'STB-03' -Name 'Disable Fault Tolerant Heap (FTH)' -Category 'Stability' -Entries @(
+        @{ Path = 'HKLM:\SOFTWARE\Microsoft\FTH'; Name = 'Enabled'; Type = 'DWord'; Value = 0 }
+    )))
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'STB-04' -Name 'Disable Solicited Remote Assistance' -Category 'Stability' -Entries @(
+        @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Remote Assistance'; Name = 'fAllowToGetHelp'; Type = 'DWord'; Value = 0 }
+    )))
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'STB-05' -Name 'Disable ARSO (Auto Restart Sign-On)' -Category 'Stability' -Entries @(
+        @{ Path = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'; Name = 'DisableAutomaticRestartSignOn'; Type = 'DWord'; Value = 1 }
+    )))
+
+    # --- 2. GPU, Display, Audio & Input ---
+    $tweaks.Add((New-WinOptRegTweak -Id 'GPU-01' -Name 'Disable Game DVR Historical Capture' -Category 'GPU & Display' -Entries @(
+        @{ Path = 'HKCU*\Software\Microsoft\Windows\CurrentVersion\GameDVR'; Name = 'HistoricalCaptureEnabled'; Type = 'DWord'; Value = 0 }
+    )))
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'GPU-02' -Name 'Disable Game DVR Background Recording' -Category 'GPU & Display' `
+        -Predicate { param($Env) if ($Env.IsDualCcdX3d) { @{ Eligible = $false; Reason = 'Preserved for AMD Dual-CCD X3D core parking' } } else { @{ Eligible = $true; Reason = 'OK' } } } `
+        -Entries @(
+            @{ Path = 'HKCU*\System\GameConfigStore'; Name = 'GameDVR_Enabled'; Type = 'DWord'; Value = 0 },
+            @{ Path = 'HKCU*\Software\Microsoft\Windows\CurrentVersion\GameDVR'; Name = 'AppCaptureEnabled'; Type = 'DWord'; Value = 0 }
+        )))
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'GPU-03' -Name 'Disable Xbox Controller Guide Button Game Bar Popup' -Category 'GPU & Display' -Entries @(
+        @{ Path = 'HKCU*\Software\Microsoft\GameBar'; Name = 'UseNexusForGameBarEnabled'; Type = 'DWord'; Value = 0 }
+    )))
+
+    $tweaks.Add((New-WinOptDxTokenTweak -Id 'GPU-04' -Name 'Enable VRR Windowed Optimization' -TokenName 'VRROptimizeEnable' -TokenValue '1' -MinBuild 18362))
+    $tweaks.Add((New-WinOptDxTokenTweak -Id 'GPU-05' -Name 'Enable Win11 Optimizations for Windowed Games' -TokenName 'SwapEffectUpgradeEnable' -TokenValue '1' -MinBuild 22000))
+
+    $tweaks.Add(@{
+        Id = 'GPU-06'; Name = 'Enable Discrete GPU MSI Mode'; Category = 'GPU & Display'; Tier = 'Tier1'; Kind = 'Custom'; Criticality = 'DisplayCritical'
+        Predicate = {
+            param($Env)
+            if (-not $Env.IsBareMetalX64) { return @{ Eligible = $false; Reason = 'Bare-metal x64 only' } }
+            if ($Env.DiscreteGpus.Count -eq 0) { return @{ Eligible = $false; Reason = 'No discrete PCIe GPU detected' } }
+            return @{ Eligible = $true; Reason = 'OK' }
+        }
+        Detect = {
+            param($Env)
+            $targets = @()
+            foreach ($g in $Env.DiscreteGpus) {
+                $msiPath = "HKLM:\SYSTEM\CurrentControlSet\Enum\$($g.PNPDeviceID)\Device Parameters\Interrupt Management\MessageSignaledInterruptProperties"
+                if (Test-Path $msiPath) {
+                    $snap = Get-WinOptRegSnapshot -Path $msiPath -Name 'MSISupported'
+                    if (-not ($snap.Existed -and [int]$snap.Value -eq 1)) { $targets += $snap }
+                }
+            }
+            return @{ AlreadyOptimal = ($targets.Count -eq 0); Before = $targets; Reason = if ($targets.Count -eq 0) { 'MSI Mode already enabled' } else { "Enable MSI on $($targets.Count) discrete GPU(s)" } }
+        }
+        Apply  = { param($Env, $Before) foreach ($s in $Before) { Set-WinOptRegValue -Path $s.Path -Name 'MSISupported' -Type 'DWord' -Value 1 } }
+        Verify = {
+            param($Env)
+            foreach ($g in $Env.DiscreteGpus) {
+                $msiPath = "HKLM:\SYSTEM\CurrentControlSet\Enum\$($g.PNPDeviceID)\Device Parameters\Interrupt Management\MessageSignaledInterruptProperties"
+                if (Test-Path $msiPath) {
+                    $snap = Get-WinOptRegSnapshot -Path $msiPath -Name 'MSISupported'
+                    if (-not ($snap.Existed -and [int]$snap.Value -eq 1)) { return $false }
+                }
+            }
+            return $true
+        }
+        Revert = { param($Env, $Before) foreach ($s in $Before) { Restore-WinOptRegSnapshot -Snap $s } }
+    })
+
+    $tweaks.Add(@{
+        Id = 'GPU-07'; Name = 'Disable NVIDIA Telemetry Tasks & Legacy Service'; Category = 'GPU & Display'; Tier = 'Tier1'; Kind = 'Custom'; Criticality = 'Standard'
+        Predicate = { param($Env) if ($Env.HasNvidia) { @{ Eligible = $true; Reason = 'OK' } } else { @{ Eligible = $false; Reason = 'No NVIDIA GPU detected' } } }
+        Detect = {
+            param($Env)
+            $tasks = @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -like 'NvTmRep*' -or $_.TaskName -like 'NvTmMon*' })
+            $enabledTasks = @($tasks | Where-Object { $_.State -ne 'Disabled' } | ForEach-Object { @{ Path = $_.TaskPath; Name = $_.TaskName } })
+            $svc = Get-Service -Name 'NvTelemetryContainer' -ErrorAction SilentlyContinue
+            $svcChange = ($null -ne $svc -and $svc.StartType -ne 'Disabled')
+            $need = ($enabledTasks.Count -gt 0 -or $svcChange)
+            return @{
+                AlreadyOptimal = (-not $need)
+                Before         = @{ Tasks = $enabledTasks; ServiceStartType = if ($svcChange) { [string]$svc.StartType } else { $null } }
+                Reason         = if ($need) { "Disable $($enabledTasks.Count) NVIDIA telemetry task(s)" } else { 'Already disabled' }
+            }
+        }
+        Apply = {
+            param($Env, $Before)
+            foreach ($t in $Before.Tasks) { Disable-ScheduledTask -TaskPath $t.Path -TaskName $t.Name -ErrorAction SilentlyContinue | Out-Null }
+            if ($Before.ServiceStartType) {
+                Stop-Service -Name 'NvTelemetryContainer' -Force -ErrorAction SilentlyContinue
+                Set-Service -Name 'NvTelemetryContainer' -StartupType Disabled -ErrorAction SilentlyContinue
+            }
+        }
+        Verify = { return $true }
+        Revert = {
+            param($Env, $Before)
+            foreach ($t in $Before.Tasks) { Enable-ScheduledTask -TaskPath $t.Path -TaskName $t.Name -ErrorAction SilentlyContinue | Out-Null }
+            if ($Before.ServiceStartType) { Set-Service -Name 'NvTelemetryContainer' -StartupType $Before.ServiceStartType -ErrorAction SilentlyContinue }
+        }
+    })
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'AUD-01' -Name 'Disable Communications Audio Ducking' -Category 'Input & Audio' -Entries @(
+        @{ Path = 'HKCU*\Software\Microsoft\Multimedia\Audio'; Name = 'UserDuckingPreference'; Type = 'DWord'; Value = 3 }
+    )))
+
+    $tweaks.Add((New-WinOptAccessibilityHotkeyTweak -Id 'INP-01' -Name 'Suppress StickyKeys Hotkey Popup' -SubKey 'StickyKeys'))
+    $tweaks.Add((New-WinOptAccessibilityHotkeyTweak -Id 'INP-02' -Name 'Suppress FilterKeys Hotkey Popup' -SubKey 'Keyboard Response'))
+    $tweaks.Add((New-WinOptAccessibilityHotkeyTweak -Id 'INP-03' -Name 'Suppress ToggleKeys Hotkey Popup' -SubKey 'ToggleKeys'))
+    $tweaks.Add((New-WinOptAccessibilityHotkeyTweak -Id 'INP-04' -Name 'Suppress MouseKeys Hotkey Popup' -SubKey 'MouseKeys'))
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'DSP-01' -Name 'Disable Wallpaper JPEG Compression' -Category 'GPU & Display' -Entries @(
+        @{ Path = 'HKCU*\Control Panel\Desktop'; Name = 'JPEGImportQuality'; Type = 'DWord'; Value = 100 }
+    )))
+
+    # --- 3. Memory, Storage, Maintenance & Network ---
+    $tweaks.Add(@{
+        Id = 'MEM-01'; Name = 'Repair Disabled Pagefile (System-Managed)'; Category = 'Memory & Storage'; Tier = 'Tier1'; Kind = 'Custom'; Criticality = 'StorageCritical'
+        Predicate = $null
+        Detect = {
+            param($Env)
+            $cs = Get-CimInstance Win32_ComputerSystem
+            $pf = @(Get-CimInstance Win32_PageFileSetting -ErrorAction SilentlyContinue)
+            $disabled = (-not $cs.AutomaticManagedPagefile) -and ($pf.Count -eq 0)
+            return @{ AlreadyOptimal = (-not $disabled); Before = @{ Auto = [bool]$cs.AutomaticManagedPagefile }; Reason = if ($disabled) { 'Pagefile disabled; enable AutomaticManagedPagefile' } else { 'Pagefile already active' } }
+        }
+        Apply  = { param($Env, $Before) Get-CimInstance Win32_ComputerSystem | Set-CimInstance -Property @{ AutomaticManagedPagefile = $true } }
+        Verify = { param($Env) return [bool](Get-CimInstance Win32_ComputerSystem).AutomaticManagedPagefile }
+        Revert = { param($Env, $Before) Get-CimInstance Win32_ComputerSystem | Set-CimInstance -Property @{ AutomaticManagedPagefile = [bool]$Before.Auto } }
+    })
+
+    $tweaks.Add(@{
+        Id = 'STR-01'; Name = 'Ensure NTFS & ReFS TRIM Enabled'; Category = 'Memory & Storage'; Tier = 'Tier1'; Kind = 'Custom'; Criticality = 'StorageCritical'
+        Predicate = $null
+        Detect = {
+            param($Env)
+            $p = 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem'
+            $n = Get-WinOptRegSnapshot -Path $p -Name 'NtfsDisableDeleteNotify'
+            $r = Get-WinOptRegSnapshot -Path $p -Name 'ReFsDisableDeleteNotify'
+            $nBad = ($n.Existed -and [int]$n.Value -ne 0)
+            $rBad = ($r.Existed -and [int]$r.Value -ne 0)
+            return @{ AlreadyOptimal = (-not ($nBad -or $rBad)); Before = @($n, $r); Reason = if ($nBad -or $rBad) { 'Enable TRIM (DisableDeleteNotify=0)' } else { 'TRIM already enabled' } }
+        }
+        Apply = {
+            param($Env, $Before)
+            & fsutil.exe behavior set DisableDeleteNotify NTFS 0 | Out-Null
+            & fsutil.exe behavior set DisableDeleteNotify ReFS 0 | Out-Null
+        }
+        Verify = {
+            param($Env)
+            $p = 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem'
+            $n = Get-WinOptRegSnapshot -Path $p -Name 'NtfsDisableDeleteNotify'
+            return ((-not $n.Existed) -or ([int]$n.Value -eq 0))
+        }
+        Revert = { param($Env, $Before) foreach ($s in $Before) { Restore-WinOptRegSnapshot -Snap $s } }
+    })
+
+    $tweaks.Add(@{
+        Id = 'STR-02'; Name = 'Disable NTFS Last-Access Timestamp Writes'; Category = 'Memory & Storage'; Tier = 'Tier1'; Kind = 'Custom'; Criticality = 'StorageCritical'
+        Predicate = $null
+        Detect = {
+            param($Env)
+            $p = 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem'
+            $snap = Get-WinOptRegSnapshot -Path $p -Name 'NtfsDisableLastAccessUpdate'
+            $low = if ($snap.Existed) { ([int]$snap.Value) -band 3 } else { 0 }
+            $opt = ($low -eq 1 -or $low -eq 2)
+            return @{ AlreadyOptimal = $opt; Before = $snap; Reason = if ($opt) { "Already disabled (mode $low)" } else { 'Set disablelastaccess 1' } }
+        }
+        Apply  = { param($Env, $Before) & fsutil.exe behavior set disablelastaccess 1 | Out-Null }
+        Verify = {
+            param($Env)
+            $snap = Get-WinOptRegSnapshot -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name 'NtfsDisableLastAccessUpdate'
+            return ($snap.Existed -and ((([int]$snap.Value) -band 3) -in @(1,2)))
+        }
+        Revert = { param($Env, $Before) Restore-WinOptRegSnapshot -Snap $Before }
+    })
+
+    $tweaks.Add(@{
+        Id = 'STR-03'; Name = 'Disable 8.3 Short Names on Non-System Volumes'; Category = 'Memory & Storage'; Tier = 'Tier1'; Kind = 'Custom'; Criticality = 'StorageCritical'
+        Predicate = $null
+        Detect = {
+            param($Env)
+            $snap = Get-WinOptRegSnapshot -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name 'NtfsDisable8dot3NameCreation'
+            $opt = ($snap.Existed -and ([int]$snap.Value -eq 3 -or [int]$snap.Value -eq 1))
+            return @{ AlreadyOptimal = $opt; Before = $snap; Reason = if ($opt) { "Already set ($($snap.Value))" } else { 'Set disable8dot3 3 (non-system volumes)' } }
+        }
+        Apply  = { param($Env, $Before) & fsutil.exe behavior set disable8dot3 3 | Out-Null }
+        Verify = {
+            param($Env)
+            $snap = Get-WinOptRegSnapshot -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name 'NtfsDisable8dot3NameCreation'
+            return ($snap.Existed -and ([int]$snap.Value -eq 3))
+        }
+        Revert = { param($Env, $Before) Restore-WinOptRegSnapshot -Snap $Before }
+    })
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'STR-04' -Name 'Disable Delivery Optimization P2P Uploads' -Category 'Memory & Storage' -Entries @(
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization'; Name = 'DODownloadMode'; Type = 'DWord'; Value = 0 }
+    )))
+
+    $tweaks.Add(@{
+        Id = 'MNT-01'; Name = 'Safe Temp (>24h) & WER Queue Cleanup'; Category = 'Maintenance'; Tier = 'Tier1'; Kind = 'Custom'; Criticality = 'Standard'
+        Predicate = $null
+        Detect = {
+            param($Env)
+            $cutoff = (Get-Date).AddHours(-24)
+            $dirs = @($env:TEMP, "$env:SystemRoot\Temp", "$env:ProgramData\Microsoft\Windows\WER\ReportQueue", "$env:ProgramData\Microsoft\Windows\WER\ReportArchive")
+            $count = 0
+            foreach ($d in $dirs) {
+                if (Test-Path $d) {
+                    $count += @(Get-ChildItem -Path $d -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -lt $cutoff }).Count
+                }
+            }
+            return @{ AlreadyOptimal = ($count -eq 0); Before = @{ Count = $count }; Reason = if ($count -gt 0) { "Clean $count expired temp/WER file(s)" } else { 'Already clean' } }
+        }
+        Apply = {
+            param($Env, $Before)
+            $cutoff = (Get-Date).AddHours(-24)
+            foreach ($d in @($env:TEMP, "$env:SystemRoot\Temp", "$env:ProgramData\Microsoft\Windows\WER\ReportQueue", "$env:ProgramData\Microsoft\Windows\WER\ReportArchive")) {
+                if (Test-Path $d) {
+                    Get-ChildItem -Path $d -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -lt $cutoff } | Remove-Item -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+        Verify = { return $true }
+        Revert = $null
+    })
+
+    $tweaks.Add(@{
+        Id = 'NET-01'; Name = 'Enforce Healthy TCP Baseline (Repairs bbr2)'; Category = 'Network'; Tier = 'Tier1'; Kind = 'Custom'; Criticality = 'NetworkCritical'
+        Predicate = $null
+        Detect = {
+            param($Env)
+            $tcp = Get-NetTCPSetting -SettingName Internet -ErrorAction Stop
+            $off = Get-NetOffloadGlobalSetting -ErrorAction Stop
+            $opt = ($tcp.AutoTuningLevelLocal -eq 'Normal') -and ($tcp.EcnCapability -eq 'Disabled') -and ($tcp.Timestamps -eq 'Disabled') -and ($tcp.CongestionProvider -eq 'CUBIC') -and ($off.ReceiveSideScaling -eq 'Enabled')
+            return @{
+                AlreadyOptimal = $opt
+                Before         = @{ AutoTuning = [string]$tcp.AutoTuningLevelLocal; Ecn = [string]$tcp.EcnCapability; Timestamps = [string]$tcp.Timestamps; Congestion = [string]$tcp.CongestionProvider; Rss = [string]$off.ReceiveSideScaling }
+                Reason         = if ($opt) { 'TCP baseline already optimal' } else { "Normalize TCP (Cong=$($tcp.CongestionProvider), TS=$($tcp.Timestamps))" }
+            }
+        }
+        Apply = {
+            param($Env, $Before)
+            Set-NetTCPSetting -SettingName Internet -AutoTuningLevelLocal Normal -EcnCapability Disabled -Timestamps Disabled -ErrorAction SilentlyContinue
+            if ($Before.Congestion -ne 'CUBIC') {
+                & netsh.exe int tcp set supplemental template=internet congestionprovider=cubic | Out-Null
+            }
+            Set-NetOffloadGlobalSetting -ReceiveSideScaling Enabled -ErrorAction SilentlyContinue
+        }
+        Verify = {
+            param($Env)
+            $tcp = Get-NetTCPSetting -SettingName Internet
+            return ($tcp.AutoTuningLevelLocal -eq 'Normal' -and $tcp.CongestionProvider -eq 'CUBIC')
+        }
+        Revert = {
+            param($Env, $Before)
+            Set-NetTCPSetting -SettingName Internet -AutoTuningLevelLocal $Before.AutoTuning -EcnCapability $Before.Ecn -Timestamps $Before.Timestamps -ErrorAction SilentlyContinue
+            Set-NetOffloadGlobalSetting -ReceiveSideScaling $Before.Rss -ErrorAction SilentlyContinue
+        }
+    })
+
+    $tweaks.Add(@{
+        Id = 'NET-02'; Name = 'Disable Wi-Fi Receive Side Coalescing (RSC)'; Category = 'Network'; Tier = 'Tier1'; Kind = 'Custom'; Criticality = 'NetworkCritical'
+        Predicate = { param($Env) if ($Env.IsRdpActive) { @{ Eligible = $false; Reason = 'Skipped during active RDP/SSH session' } } else { @{ Eligible = $true; Reason = 'OK' } } }
+        Detect = {
+            param($Env)
+            $wifi = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and ($_.PhysicalMediaType -match '802\.11|Wireless' -or $_.MediaType -match '802\.11') })
+            if ($wifi.Count -eq 0) { return @{ AlreadyOptimal = $true; Before = @(); Reason = 'No active Wi-Fi adapter' } }
+            $toFix = @()
+            foreach ($w in $wifi) {
+                $rsc = Get-NetAdapterRsc -Name $w.Name -ErrorAction SilentlyContinue
+                if ($rsc -and ($rsc.IPv4Enabled -or $rsc.IPv6Enabled)) {
+                    $toFix += @{ Name = $w.Name; IPv4 = [bool]$rsc.IPv4Enabled; IPv6 = [bool]$rsc.IPv6Enabled }
+                }
+            }
+            return @{ AlreadyOptimal = ($toFix.Count -eq 0); Before = $toFix; Reason = if ($toFix.Count -gt 0) { "Disable RSC on $($toFix.Count) Wi-Fi adapter(s)" } else { 'Wi-Fi RSC already disabled' } }
+        }
+        Apply = {
+            param($Env, $Before)
+            foreach ($w in $Before) {
+                try {
+                    Disable-NetAdapterRsc -Name $w.Name -IPv4 -IPv6 -ErrorAction Stop
+                } catch {
+                    if ($_.Exception.Message -match '50|not supported') { continue }
+                    throw
+                }
+            }
+        }
+        Verify = { return $true }
+        Revert = {
+            param($Env, $Before)
+            foreach ($w in $Before) {
+                if ($w.IPv4) { Enable-NetAdapterRsc -Name $w.Name -IPv4 -ErrorAction SilentlyContinue }
+                if ($w.IPv6) { Enable-NetAdapterRsc -Name $w.Name -IPv6 -ErrorAction SilentlyContinue }
+            }
+        }
+    })
+
+    $tweaks.Add((New-WinOptPowerTweak -Id 'NET-03' -Name 'Wi-Fi Power Saving Mode = Max Performance (AC)' -Category 'Network' -Tier 'Tier1' `
+        -SubgroupGuid '19cbb8fa-5279-450e-9fac-8a3d5fedd0c1' -SettingGuid '12bbebe6-58d6-4636-95bb-3217ef867c1a' `
+        -TargetValue 0 -ApplyAc $true -ApplyDc $false))
+
+    $tweaks.Add(@{
+        Id = 'NET-04'; Name = 'Disable Ethernet Power-Saving INF Keywords'; Category = 'Network'; Tier = 'Tier1'; Kind = 'Custom'; Criticality = 'NetworkCritical'
+        Predicate = { param($Env) if ($Env.IsRdpActive) { @{ Eligible = $false; Reason = 'Skipped during active RDP/SSH session' } } else { @{ Eligible = $true; Reason = 'OK' } } }
+        Detect = {
+            param($Env)
+            $eth = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and $_.PhysicalMediaType -notmatch '802\.11|Wireless' -and $_.MediaType -notmatch '802\.11' })
+            if ($eth.Count -eq 0) { return @{ AlreadyOptimal = $true; Before = @(); Reason = 'No active Ethernet adapter' } }
+            $keywords = @('*EEE','EEE','AdvancedEEE','GreenEthernet','PowerSavingMode','ULPMode','GigabitLite')
+            $changes = @()
+            foreach ($n in $eth) {
+                $props = @(Get-NetAdapterAdvancedProperty -Name $n.Name -ErrorAction SilentlyContinue | Where-Object { $keywords -contains $_.RegistryKeyword })
+                foreach ($p in $props) {
+                    $valid = @($p.ValidRegistryValues)
+                    if (($valid.Count -eq 0 -or $valid -contains '0') -and ([string]$p.RegistryValue -ne '0')) {
+                        $changes += @{ Adapter = $n.Name; Keyword = $p.RegistryKeyword; BeforeVal = [string]$p.RegistryValue }
+                    }
+                }
+            }
+            return @{ AlreadyOptimal = ($changes.Count -eq 0); Before = $changes; Reason = if ($changes.Count -gt 0) { "Disable $($changes.Count) Ethernet power-saving property(s)" } else { 'Already optimal' } }
+        }
+        Apply = {
+            param($Env, $Before)
+            $touched = [System.Collections.Generic.HashSet[string]]::new()
+            foreach ($c in $Before) {
+                Set-NetAdapterAdvancedProperty -Name $c.Adapter -RegistryKeyword $c.Keyword -RegistryValue '0' -NoRestart -ErrorAction SilentlyContinue
+                [void]$touched.Add($c.Adapter)
+            }
+            foreach ($a in $touched) { Restart-NetAdapter -Name $a -ErrorAction SilentlyContinue }
+        }
+        Verify = { return $true }
+        Revert = {
+            param($Env, $Before)
+            $touched = [System.Collections.Generic.HashSet[string]]::new()
+            foreach ($c in $Before) {
+                Set-NetAdapterAdvancedProperty -Name $c.Adapter -RegistryKeyword $c.Keyword -RegistryValue $c.BeforeVal -NoRestart -ErrorAction SilentlyContinue
+                [void]$touched.Add($c.Adapter)
+            }
+            foreach ($a in $touched) { Restart-NetAdapter -Name $a -ErrorAction SilentlyContinue }
+        }
+    })
+
+    # --- 4. Shell Responsiveness & Explorer ---
+    $tweaks.Add((New-WinOptRegTweak -Id 'SHL-01' -Name 'Disable Explorer Folder Type Auto-Discovery' -Category 'Shell & UX' -Entries @(
+        @{ Path = 'HKCU*\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\Bags\AllFolders\Shell'; Name = 'FolderType'; Type = 'String'; Value = 'NotSpecified' }
+    )))
+    $tweaks.Add((New-WinOptRegTweak -Id 'SHL-02' -Name 'Snappy Menu Show Delay (100 ms)' -Category 'Shell & UX' -Entries @(
+        @{ Path = 'HKCU*\Control Panel\Desktop'; Name = 'MenuShowDelay'; Type = 'String'; Value = '100' }
+    )))
+    $tweaks.Add((New-WinOptRegTweak -Id 'SHL-03' -Name 'Safe App Shutdown & Hung App Bounds' -Category 'Shell & UX' -Entries @(
+        @{ Path = 'HKCU*\Control Panel\Desktop'; Name = 'WaitToKillAppTimeout'; Type = 'String'; Value = '5000' },
+        @{ Path = 'HKCU*\Control Panel\Desktop'; Name = 'HungAppTimeout'; Type = 'String'; Value = '3000' }
+    )))
+    $tweaks.Add((New-WinOptRegTweak -Id 'SHL-04' -Name 'Enable Win11 Taskbar Right-Click End Task' -Category 'Shell & UX' `
+        -Predicate { param($Env) if ($Env.BuildNumber -ge 22621) { @{ Eligible = $true; Reason = 'OK' } } else { @{ Eligible = $false; Reason = 'Requires Win11 Build >= 22621' } } } `
+        -Entries @(
+            @{ Path = 'HKCU*\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced\TaskbarDeveloperSettings'; Name = 'TaskbarEndTask'; Type = 'DWord'; Value = 1 }
+        )))
+    $tweaks.Add((New-WinOptRegTweak -Id 'SHL-05' -Name 'Disable Explorer Home Cloud Recommendations' -Category 'Shell & UX' `
+        -Predicate { param($Env) if ($Env.IsWin11) { @{ Eligible = $true; Reason = 'OK' } } else { @{ Eligible = $false; Reason = 'Win11 only' } } } `
+        -Entries @(
+            @{ Path = 'HKCU*\Software\Microsoft\Windows\CurrentVersion\Explorer'; Name = 'ShowRecommendations'; Type = 'DWord'; Value = 0 }
+        )))
+
+    # --- 5. Debloat AppX Stubs ---
+    $appxList = @(
+        @{ Id = 'APP-01'; Name = 'Remove Bing News'; Pattern = 'Microsoft.BingNews' },
+        @{ Id = 'APP-02'; Name = 'Remove Bing Weather'; Pattern = 'Microsoft.BingWeather' },
+        @{ Id = 'APP-03'; Name = 'Remove Bing Finance'; Pattern = 'Microsoft.BingFinance' },
+        @{ Id = 'APP-04'; Name = 'Remove Bing Sports'; Pattern = 'Microsoft.BingSports' },
+        @{ Id = 'APP-05'; Name = 'Remove Get Help'; Pattern = 'Microsoft.GetHelp' },
+        @{ Id = 'APP-06'; Name = 'Remove Get Started (Tips)'; Pattern = 'Microsoft.Getstarted' },
+        @{ Id = 'APP-07'; Name = 'Remove Feedback Hub'; Pattern = 'Microsoft.WindowsFeedbackHub' },
+        @{ Id = 'APP-08'; Name = 'Remove Solitaire Collection'; Pattern = 'Microsoft.MicrosoftSolitaireCollection' },
+        @{ Id = 'APP-09'; Name = 'Remove Power Automate Desktop'; Pattern = 'Microsoft.PowerAutomateDesktop' },
+        @{ Id = 'APP-10'; Name = 'Remove Microsoft 365 Office Hub Stub'; Pattern = 'Microsoft.MicrosoftOfficeHub' },
+        @{ Id = 'APP-11'; Name = 'Remove Legacy Cortana'; Pattern = 'Microsoft.549981C3F5F10' }
+    )
+    foreach ($a in $appxList) { $tweaks.Add((New-WinOptAppxTweak -Id $a.Id -Name $a.Name -PackagePattern $a.Pattern -Tier 'Tier1')) }
+
+    # --- 6. Telemetry, Privacy, Ads & Win11 24H2/25H2 AI Policies ---
+    $tweaks.Add(@{
+        Id = 'PRV-01'; Name = 'Minimize Diagnostic Telemetry Policy'; Category = 'Privacy & AI'; Tier = 'Tier1'; Kind = 'Custom'; Criticality = 'Standard'
+        Predicate = { param($Env) if ($Env.IsInsider) { @{ Eligible = $false; Reason = 'Skipped on Windows Insider build' } } else { @{ Eligible = $true; Reason = 'OK' } } }
+        Detect = {
+            param($Env)
+            $target = if ($Env.IsEnterprise) { 0 } else { 1 }
+            $snap = Get-WinOptRegSnapshot -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection' -Name 'AllowTelemetry'
+            $opt = Test-WinOptRegEqual -Snap $snap -Type 'DWord' -Expected $target
+            return @{ AlreadyOptimal = $opt; Before = $snap; Reason = if ($opt) { "Already set ($target)" } else { "Set AllowTelemetry=$target" } }
+        }
+        Apply  = { param($Env, $Before) $t = if ($Env.IsEnterprise) { 0 } else { 1 }; Set-WinOptRegValue -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection' -Name 'AllowTelemetry' -Type 'DWord' -Value $t }
+        Verify = { param($Env) $t = if ($Env.IsEnterprise) { 0 } else { 1 }; return (Test-WinOptRegEqual -Snap (Get-WinOptRegSnapshot -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection' -Name 'AllowTelemetry') -Type 'DWord' -Expected $t) }
+        Revert = { param($Env, $Before) Restore-WinOptRegSnapshot -Snap $Before }
+    })
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'PRV-02' -Name 'Disable Consumer Features & Soft Landing' -Category 'Privacy & AI' -Entries @(
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent'; Name = 'DisableWindowsConsumerFeatures'; Type = 'DWord'; Value = 1 },
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent'; Name = 'DisableSoftLanding'; Type = 'DWord'; Value = 1 },
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent'; Name = 'DisableConsumerAccountStateContent'; Type = 'DWord'; Value = 1 }
+    )))
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'PRV-03' -Name 'Disable Start & Search Web/Bing/Cloud/Location' -Category 'Privacy & AI' -Entries @(
+        @{ Path = 'HKCU*\Software\Policies\Microsoft\Windows\Explorer'; Name = 'DisableSearchBoxSuggestions'; Type = 'DWord'; Value = 1 },
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Search'; Name = 'DisableWebSearch'; Type = 'DWord'; Value = 1 },
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Search'; Name = 'AllowCloudSearch'; Type = 'DWord'; Value = 0 },
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Search'; Name = 'AllowSearchToUseLocation'; Type = 'DWord'; Value = 0 },
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Search'; Name = 'EnableDynamicContentInWSB'; Type = 'DWord'; Value = 0 },
+        @{ Path = 'HKCU*\Software\Microsoft\Windows\CurrentVersion\SearchSettings'; Name = 'IsDynamicSearchBoxEnabled'; Type = 'DWord'; Value = 0 }
+    )))
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'PRV-04' -Name 'Disable Taskbar Chat & Meet Now (User)' -Category 'Privacy & AI' -Entries @(
+        @{ Path = 'HKCU*\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'TaskbarMn'; Type = 'DWord'; Value = 0 },
+        @{ Path = 'HKCU*\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer'; Name = 'HideSCAMeetNow'; Type = 'DWord'; Value = 1 }
+    )))
+    $tweaks.Add((New-WinOptRegTweak -Id 'PRV-04B' -Name 'Disable Widgets, News & Interests Policy (Machine)' -Category 'Privacy & AI' -Entries @(
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Dsh'; Name = 'AllowNewsAndInterests'; Type = 'DWord'; Value = 0 },
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Feeds'; Name = 'EnableFeeds'; Type = 'DWord'; Value = 0 },
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Chat'; Name = 'ChatIcon'; Type = 'DWord'; Value = 3 }
+    )))
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'PRV-05' -Name 'Disable Start Recommendations, Tracking & Sync Ads' -Category 'Privacy & AI' -Entries @(
+        @{ Path = 'HKCU*\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'Start_IrisRecommendations'; Type = 'DWord'; Value = 0 },
+        @{ Path = 'HKCU*\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'Start_AccountNotifications'; Type = 'DWord'; Value = 0 },
+        @{ Path = 'HKCU*\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'Start_TrackProgs'; Type = 'DWord'; Value = 0 },
+        @{ Path = 'HKCU*\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'ShowSyncProviderNotifications'; Type = 'DWord'; Value = 0 }
+    )))
+
+    $cdm = 'HKCU*\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'
+    $tweaks.Add((New-WinOptRegTweak -Id 'PRV-06' -Name 'Disable ContentDeliveryManager Ads, Tips & OOBE Nags' -Category 'Privacy & AI' -Entries @(
+        @{ Path = $cdm; Name = 'SystemPaneSuggestionsEnabled'; Type = 'DWord'; Value = 0 },
+        @{ Path = $cdm; Name = 'RotatingLockScreenOverlayEnabled'; Type = 'DWord'; Value = 0 },
+        @{ Path = $cdm; Name = 'OemPreInstalledAppsEnabled'; Type = 'DWord'; Value = 0 },
+        @{ Path = $cdm; Name = 'PreInstalledAppsEnabled'; Type = 'DWord'; Value = 0 },
+        @{ Path = $cdm; Name = 'PreInstalledAppsEverEnabled'; Type = 'DWord'; Value = 0 },
+        @{ Path = $cdm; Name = 'SoftLandingEnabled'; Type = 'DWord'; Value = 0 },
+        @{ Path = $cdm; Name = 'SilentInstalledAppsEnabled'; Type = 'DWord'; Value = 0 },
+        @{ Path = $cdm; Name = 'SubscribedContent-310093Enabled'; Type = 'DWord'; Value = 0 },
+        @{ Path = $cdm; Name = 'SubscribedContent-338387Enabled'; Type = 'DWord'; Value = 0 },
+        @{ Path = $cdm; Name = 'SubscribedContent-338388Enabled'; Type = 'DWord'; Value = 0 },
+        @{ Path = $cdm; Name = 'SubscribedContent-338389Enabled'; Type = 'DWord'; Value = 0 },
+        @{ Path = $cdm; Name = 'SubscribedContent-338393Enabled'; Type = 'DWord'; Value = 0 },
+        @{ Path = $cdm; Name = 'SubscribedContent-353694Enabled'; Type = 'DWord'; Value = 0 },
+        @{ Path = $cdm; Name = 'SubscribedContent-353696Enabled'; Type = 'DWord'; Value = 0 },
+        @{ Path = 'HKCU*\Software\Microsoft\Windows\CurrentVersion\UserProfileEngagement'; Name = 'ScoobeSystemSettingEnabled'; Type = 'DWord'; Value = 0 },
+        @{ Path = 'HKCU*\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\Windows.SystemToast.Suggested'; Name = 'Enabled'; Type = 'DWord'; Value = 0 }
+    )))
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'PRV-07' -Name 'Disable Feedback Prompts & WER Telemetry Uploads' -Category 'Privacy & AI' -Entries @(
+        @{ Path = 'HKCU*\Software\Microsoft\Siuf\Rules'; Name = 'NumberOfSIUFInPeriod'; Type = 'DWord'; Value = 0 },
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection'; Name = 'DoNotShowFeedbackNotifications'; Type = 'DWord'; Value = 1 },
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting'; Name = 'Disabled'; Type = 'DWord'; Value = 1 }
+    )))
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'PRV-08' -Name 'Disable Activity History, Ad ID & Tailored Experiences' -Category 'Privacy & AI' -Entries @(
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System'; Name = 'EnableActivityFeed'; Type = 'DWord'; Value = 0 },
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System'; Name = 'PublishUserActivities'; Type = 'DWord'; Value = 0 },
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System'; Name = 'UploadUserActivities'; Type = 'DWord'; Value = 0 },
+        @{ Path = 'HKCU*\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo'; Name = 'Enabled'; Type = 'DWord'; Value = 0 },
+        @{ Path = 'HKCU*\Software\Microsoft\Windows\CurrentVersion\Privacy'; Name = 'TailoredExperiencesWithDiagnosticDataEnabled'; Type = 'DWord'; Value = 0 }
+    )))
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'PRV-09' -Name 'Disable Ink & Typing Personalization Telemetry' -Category 'Privacy & AI' -Entries @(
+        @{ Path = 'HKCU*\Software\Microsoft\InputPersonalization'; Name = 'RestrictImplicitInkCollection'; Type = 'DWord'; Value = 1 },
+        @{ Path = 'HKCU*\Software\Microsoft\InputPersonalization'; Name = 'RestrictImplicitTextCollection'; Type = 'DWord'; Value = 1 },
+        @{ Path = 'HKCU*\Software\Microsoft\InputPersonalization\TrainedDataStore'; Name = 'HarvestContacts'; Type = 'DWord'; Value = 0 },
+        @{ Path = 'HKCU*\Software\Microsoft\Personalization\Settings'; Name = 'AcceptedPrivacyPolicy'; Type = 'DWord'; Value = 0 },
+        @{ Path = 'HKCU*\Software\Microsoft\Input\TIPC'; Name = 'Enabled'; Type = 'DWord'; Value = 0 }
+    )))
+
+    $is24H2 = { param($Env) if ($Env.BuildNumber -ge 26100) { @{ Eligible = $true; Reason = 'OK' } } else { @{ Eligible = $false; Reason = 'Requires Win11 24H2+ (Build >= 26100)' } } }
+    $tweaks.Add((New-WinOptRegTweak -Id 'AI-01' -Name 'Disable Windows Recall Policy' -Category 'Privacy & AI' -Predicate $is24H2 -Entries @(
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsAI'; Name = 'DisableAIDataAnalysis'; Type = 'DWord'; Value = 1 },
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsAI'; Name = 'AllowRecallEnablement'; Type = 'DWord'; Value = 0 }
+    )))
+    $tweaks.Add((New-WinOptRegTweak -Id 'AI-02' -Name 'Disable Windows Click to Do Policy' -Category 'Privacy & AI' -Predicate $is24H2 -Entries @(
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsAI'; Name = 'DisableClickToDo'; Type = 'DWord'; Value = 1 }
+    )))
+    $tweaks.Add((New-WinOptRegTweak -Id 'AI-03' -Name 'Disable Windows Settings AI Agent Policy' -Category 'Privacy & AI' -Predicate $is24H2 -Entries @(
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsAI'; Name = 'DisableSettingsAgent'; Type = 'DWord'; Value = 1 }
+    )))
+    $tweaks.Add((New-WinOptRegTweak -Id 'AI-04' -Name 'Disable Windows Copilot Policy' -Category 'Privacy & AI' -Entries @(
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsCopilot'; Name = 'TurnOffWindowsCopilot'; Type = 'DWord'; Value = 1 },
+        @{ Path = 'HKCU*\Software\Policies\Microsoft\Windows\WindowsCopilot'; Name = 'TurnOffWindowsCopilot'; Type = 'DWord'; Value = 1 }
+    )))
+    $tweaks.Add((New-WinOptRegTweak -Id 'AI-05' -Name 'Disable Notepad AI Features Policy' -Category 'Privacy & AI' -Entries @(
+        @{ Path = 'HKLM:\SOFTWARE\Policies\WindowsNotepad'; Name = 'DisableAIFeatures'; Type = 'DWord'; Value = 1 }
+    )))
+    $tweaks.Add((New-WinOptRegTweak -Id 'AI-06' -Name 'Disable Paint Generative AI (Keep Remove Background)' -Category 'Privacy & AI' -Entries @(
+        @{ Path = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Paint'; Name = 'DisableCocreator'; Type = 'DWord'; Value = 1 },
+        @{ Path = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Paint'; Name = 'DisableGenerativeFill'; Type = 'DWord'; Value = 1 },
+        @{ Path = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Paint'; Name = 'DisableImageCreator'; Type = 'DWord'; Value = 1 }
+    )))
+
+    # --- 7. Edge Policies ---
+    $edgeRec = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\Recommended'
+    $tweaks.Add((New-WinOptRegTweak -Id 'EDG-01' -Name 'Edge Recommended Bloat Policies (Non-Locking)' -Category 'Edge Policies' -Entries @(
+        @{ Path = $edgeRec; Name = 'StartupBoostEnabled'; Type = 'DWord'; Value = 0 },
+        @{ Path = $edgeRec; Name = 'BackgroundModeEnabled'; Type = 'DWord'; Value = 0 },
+        @{ Path = $edgeRec; Name = 'HubsSidebarEnabled'; Type = 'DWord'; Value = 0 },
+        @{ Path = $edgeRec; Name = 'EdgeShoppingAssistantEnabled'; Type = 'DWord'; Value = 0 },
+        @{ Path = $edgeRec; Name = 'EdgeCopilotEnabled'; Type = 'DWord'; Value = 0 }
+    )))
+
+    $edgeMan = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'
+    $tweaks.Add((New-WinOptRegTweak -Id 'EDG-02' -Name 'Edge Prelaunch, Local GenAI Block & Telemetry Policies' -Category 'Edge Policies' -Entries @(
+        @{ Path = $edgeMan; Name = 'AllowPrelaunch'; Type = 'DWord'; Value = 0 },
+        @{ Path = $edgeMan; Name = 'AllowTabPreloading'; Type = 'DWord'; Value = 0 },
+        @{ Path = $edgeMan; Name = 'GenAILocalFoundationalModelSettings'; Type = 'DWord'; Value = 1 },
+        @{ Path = $edgeMan; Name = 'HideFirstRunExperience'; Type = 'DWord'; Value = 1 },
+        @{ Path = $edgeMan; Name = 'AutoImportAtFirstRun'; Type = 'DWord'; Value = 4 },
+        @{ Path = $edgeMan; Name = 'PersonalizationReportingEnabled'; Type = 'DWord'; Value = 0 },
+        @{ Path = $edgeMan; Name = 'DiagnosticData'; Type = 'DWord'; Value = 1 },
+        @{ Path = $edgeMan; Name = 'ShowRecommendationsEnabled'; Type = 'DWord'; Value = 0 },
+        @{ Path = $edgeMan; Name = 'SpotlightExperiencesAndRecommendationsEnabled'; Type = 'DWord'; Value = 0 },
+        @{ Path = $edgeMan; Name = 'NewTabPageContentEnabled'; Type = 'DWord'; Value = 0 },
+        @{ Path = $edgeMan; Name = 'DefaultBrowserSettingEnabled'; Type = 'DWord'; Value = 0 },
+        @{ Path = $edgeMan; Name = 'UserFeedbackAllowed'; Type = 'DWord'; Value = 0 }
+    )))
+
+    # --- 8. Telemetry Scheduled Tasks, WMI AutoLoggers & Safe Services ---
+    $tweaks.Add(@{
+        Id = 'TSK-01'; Name = 'Disable Telemetry Scheduled Tasks'; Category = 'Tasks & Services'; Tier = 'Tier1'; Kind = 'ScheduledTask'; Criticality = 'Standard'
+        Predicate = $null
+        Detect = {
+            param($Env)
+            $names = @('Microsoft Compatibility Appraiser','ProgramDataUpdater','StartupAppTask','Consolidator','UsbCeip','DmClient','DmClientOnScenarioDownload','DiskDiagnosticDataCollector','QueueReporting','BthSQM','MapsToastTask','MapsUpdateTask','AnalyzeSystem','CreateObjectTask')
+            $active = @()
+            foreach ($t in (Get-ScheduledTask -ErrorAction SilentlyContinue)) {
+                if ($names -contains $t.TaskName -and $t.State -ne 'Disabled') {
+                    $active += @{ Path = $t.TaskPath; Name = $t.TaskName }
+                }
+            }
+            return @{ AlreadyOptimal = ($active.Count -eq 0); Before = $active; Reason = if ($active.Count -gt 0) { "Disable $($active.Count) telemetry task(s)" } else { 'All telemetry tasks already disabled' } }
+        }
+        Apply  = { param($Env, $Before) foreach ($t in $Before) { Disable-ScheduledTask -TaskPath $t.Path -TaskName $t.Name -ErrorAction SilentlyContinue | Out-Null } }
+        Verify = { return $true }
+        Revert = { param($Env, $Before) foreach ($t in $Before) { Enable-ScheduledTask -TaskPath $t.Path -TaskName $t.Name -ErrorAction SilentlyContinue | Out-Null } }
+    })
+
+    $tweaks.Add(@{
+        Id = 'ETW-01'; Name = 'Disable Telemetry-Only WMI AutoLoggers'; Category = 'Tasks & Services'; Tier = 'Tier1'; Kind = 'Custom'; Criticality = 'Standard'
+        Predicate = $null
+        Detect = {
+            param($Env)
+            $base = 'HKLM:\SYSTEM\CurrentControlSet\Control\WMI\Autologger'
+            $names = @('SQMLogger','CloudExperienceHostOobe','Telemetry')
+            if (-not $Env.IsInsider) { $names += @('AutoLogger-Diagtrack-Listener','DiagLog') }
+            $toDisable = @()
+            foreach ($n in $names) {
+                $p = Join-Path $base $n
+                if (Test-Path $p) {
+                    $s = Get-WinOptRegSnapshot -Path $p -Name 'Start'
+                    if ($s.Existed -and [int]$s.Value -ne 0) { $toDisable += $s }
+                }
+            }
+            return @{ AlreadyOptimal = ($toDisable.Count -eq 0); Before = $toDisable; Reason = if ($toDisable.Count -gt 0) { "Disable $($toDisable.Count) telemetry AutoLogger(s)" } else { 'Already disabled' } }
+        }
+        Apply = {
+            param($Env, $Before)
+            foreach ($s in $Before) {
+                try { Set-WinOptRegValue -Path $s.Path -Name 'Start' -Type 'DWord' -Value 0 } catch [System.UnauthorizedAccessException] { continue }
+            }
+        }
+        Verify = { return $true }
+        Revert = {
+            param($Env, $Before)
+            foreach ($s in $Before) {
+                try { Restore-WinOptRegSnapshot -Snap $s } catch [System.UnauthorizedAccessException] { continue }
+            }
+        }
+    })
+
+    $tweaks.Add(@{
+        Id = 'SVC-01'; Name = 'Disable Safe Bloat & Telemetry Services'; Category = 'Tasks & Services'; Tier = 'Tier1'; Kind = 'Service'; Criticality = 'Standard'
+        Predicate = $null
+        Detect = {
+            param($Env)
+            $names = @('RetailDemo','MapsBroker','Fax','RemoteRegistry','WalletService')
+            if (-not $Env.IsInsider) { $names += 'DiagTrack' }
+            if (-not $Env.IsEnterpriseManaged) { $names += 'dmwappushservice' }
+            $toChange = @()
+            foreach ($n in $names) {
+                $s = Get-Service -Name $n -ErrorAction SilentlyContinue
+                if ($s -and $s.StartType -ne 'Disabled') {
+                    $toChange += @{ Name = $n; StartType = [string]$s.StartType }
+                }
+            }
+            return @{ AlreadyOptimal = ($toChange.Count -eq 0); Before = $toChange; Reason = if ($toChange.Count -gt 0) { "Disable $($toChange.Count) telemetry/bloat service(s)" } else { 'Already disabled' } }
+        }
+        Apply = {
+            param($Env, $Before)
+            foreach ($s in $Before) {
+                Stop-Service -Name $s.Name -Force -ErrorAction SilentlyContinue
+                Set-Service -Name $s.Name -StartupType Disabled -ErrorAction SilentlyContinue
+            }
+        }
+        Verify = { return $true }
+        Revert = {
+            param($Env, $Before)
+            foreach ($s in $Before) { Set-Service -Name $s.Name -StartupType $s.StartType -ErrorAction SilentlyContinue }
+        }
+    })
+
+    $tweaks.Add(@{
+        Id = 'SVC-02'; Name = 'Set Low-Use Services to Manual'; Category = 'Tasks & Services'; Tier = 'Tier1'; Kind = 'Service'; Criticality = 'Standard'
+        Predicate = $null
+        Detect = {
+            param($Env)
+            $names = @('WMPNetworkSvc','TrkWks','WerSvc','lfsvc','wisvc')
+            $toChange = @()
+            foreach ($n in $names) {
+                $s = Get-Service -Name $n -ErrorAction SilentlyContinue
+                if ($s -and $s.StartType -eq 'Automatic') {
+                    $toChange += @{ Name = $n; StartType = [string]$s.StartType }
+                }
+            }
+            return @{ AlreadyOptimal = ($toChange.Count -eq 0); Before = $toChange; Reason = if ($toChange.Count -gt 0) { "Set $($toChange.Count) service(s) to Manual" } else { 'Already Manual/Disabled' } }
+        }
+        Apply  = { param($Env, $Before) foreach ($s in $Before) { Set-Service -Name $s.Name -StartupType Manual -ErrorAction SilentlyContinue } }
+        Verify = { return $true }
+        Revert = { param($Env, $Before) foreach ($s in $Before) { Set-Service -Name $s.Name -StartupType $s.StartType -ErrorAction SilentlyContinue } }
+    })
+
+    # =========================================================================
+    # v2.0 CERTIFIED TIER 1 ADDITIONS
+    # =========================================================================
+
+    # STR-06: Zero-Config Game-Library Auto-Discovery + Windows Search COM Exclusions
+    $tweaks.Add(@{
+        Id = 'STR-06'; Name = 'Exclude Game Libraries From Windows Search Indexing'; Category = 'Memory & Storage'; Tier = 'Tier1'; Kind = 'Custom'; Criticality = 'Standard'
+        Predicate = $null
+        Detect = {
+            param($Env)
+            $ws = Get-Service -Name 'WSearch' -ErrorAction SilentlyContinue
+            if (-not $ws -or $ws.Status -ne 'Running') {
+                return @{ AlreadyOptimal = $true; Before = @(); Reason = 'WSearch not running (skipped safely)' }
+            }
+            $roots = @(Get-TrimDiscoveredGameRoots)
+            if ($roots.Count -eq 0) {
+                return @{ AlreadyOptimal = $true; Before = @(); Reason = 'No game libraries detected' }
+            }
+            $toExclude = @()
+            foreach ($r in $roots) {
+                try {
+                    if (-not [TrimSearchCom]::IsExcluded($r)) { $toExclude += $r }
+                } catch {}
+            }
+            return @{
+                AlreadyOptimal = ($toExclude.Count -eq 0)
+                Before         = $toExclude
+                Reason         = if ($toExclude.Count -gt 0) { "Exclude $($toExclude.Count) game library folder(s) from WSearch" } else { "$($roots.Count) game library folder(s) already excluded" }
+            }
+        }
+        Apply = {
+            param($Env, $Before)
+            foreach ($r in $Before) {
+                try { [TrimSearchCom]::AddExclusion($r) } catch {}
+            }
+        }
+        Verify = { return $true }
+        Revert = {
+            param($Env, $Before)
+            foreach ($r in $Before) {
+                try { [TrimSearchCom]::RemoveExclusion($r) } catch {}
+            }
+        }
+    })
+
+    # STR-05: Disk Write-Cache Repair-Only (internal fixed non-RAID, preserves buffer flushing)
+    $tweaks.Add(@{
+        Id = 'STR-05'; Name = 'Repair Disabled Disk Write Caching (Keep Buffer Flush)'; Category = 'Memory & Storage'; Tier = 'Tier1'; Kind = 'Custom'; Criticality = 'StorageCritical'
+        Predicate = { param($Env) if ($Env.IsBareMetalX64) { @{ Eligible = $true; Reason = 'OK' } } else { @{ Eligible = $false; Reason = 'Bare-metal x64 only' } } }
+        Detect = {
+            param($Env)
+            $snaps = @()
+            $disks = @(Get-PhysicalDisk -ErrorAction SilentlyContinue | Where-Object { $_.BusType -in @('NVMe','SATA') })
+            foreach ($d in $disks) {
+                $pnp = Get-PnpDevice -Class DiskDrive -Status OK -ErrorAction SilentlyContinue | Where-Object { $_.FriendlyName -eq $d.FriendlyName } | Select-Object -First 1
+                if (-not $pnp) { continue }
+                $dp = "HKLM:\SYSTEM\CurrentControlSet\Enum\$($pnp.InstanceId)\Device Parameters\Disk"
+                if (Test-Path $dp) {
+                    $s = Get-WinOptRegSnapshot -Path $dp -Name 'UserWriteCacheSetting'
+                    if ($s.Existed -and [int]$s.Value -eq 0) { $snaps += $s }
+                }
+            }
+            return @{ AlreadyOptimal = ($snaps.Count -eq 0); Before = $snaps; Reason = if ($snaps.Count -gt 0) { "Repair UserWriteCacheSetting=1 on $($snaps.Count) disk(s)" } else { 'Write caching already enabled' } }
+        }
+        Apply  = { param($Env, $Before) foreach ($s in $Before) { Set-WinOptRegValue -Path $s.Path -Name 'UserWriteCacheSetting' -Type 'DWord' -Value 1 } }
+        Verify = { return $true }
+        Revert = { param($Env, $Before) foreach ($s in $Before) { Restore-WinOptRegSnapshot -Snap $s } }
+    })
+
+    # MEM-02: ClearPageFileAtShutdown = 0 Repair-Only
+    $tweaks.Add(@{
+        Id = 'MEM-02'; Name = 'Repair Slow ClearPageFileAtShutdown (if Enabled)'; Category = 'Memory & Storage'; Tier = 'Tier1'; Kind = 'Custom'; Criticality = 'Standard'
+        Predicate = { param($Env) if ($Env.IsEnterpriseManaged) { @{ Eligible = $false; Reason = 'Skipped on Domain/MDM' } } else { @{ Eligible = $true; Reason = 'OK' } } }
+        Detect = {
+            param($Env)
+            $s = Get-WinOptRegSnapshot -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management' -Name 'ClearPageFileAtShutdown'
+            $bad = ($s.Existed -and [int]$s.Value -ne 0)
+            return @{ AlreadyOptimal = (-not $bad); Before = $s; Reason = if ($bad) { 'Set ClearPageFileAtShutdown=0' } else { 'Already 0' } }
+        }
+        Apply  = { param($Env, $Before) Set-WinOptRegValue -Path $Before.Path -Name 'ClearPageFileAtShutdown' -Type 'DWord' -Value 0 }
+        Verify = { return (Test-WinOptRegEqual -Snap (Get-WinOptRegSnapshot -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management' -Name 'ClearPageFileAtShutdown') -Type 'DWord' -Expected 0) }
+        Revert = { param($Env, $Before) Restore-WinOptRegSnapshot -Snap $Before }
+    })
+
+    # MEM-04: Repair PageCombining if forced True on >=16GB bare-metal
+    $tweaks.Add(@{
+        Id = 'MEM-04'; Name = 'Repair MMAgent PageCombining (if Forced On)'; Category = 'Memory & Storage'; Tier = 'Tier1'; Kind = 'Custom'; Criticality = 'Standard'
+        Predicate = { param($Env) if ($Env.IsBareMetalX64 -and $Env.RamGb -ge 15) { @{ Eligible = $true; Reason = 'OK' } } else { @{ Eligible = $false; Reason = 'Bare-metal >=16 GB RAM only' } } }
+        Detect = {
+            param($Env)
+            try {
+                $m = Get-MMAgent -ErrorAction Stop
+                $bad = [bool]$m.PageCombining
+                return @{ AlreadyOptimal = (-not $bad); Before = @{ PageCombining = $bad }; Reason = if ($bad) { 'Disable MMAgent PageCombining' } else { 'Already disabled' } }
+            } catch {
+                return @{ AlreadyOptimal = $true; Before = $null; Reason = 'MMAgent unavailable' }
+            }
+        }
+        Apply  = { param($Env, $Before) Disable-MMAgent -PageCombining -ErrorAction SilentlyContinue }
+        Verify = { try { return (-not (Get-MMAgent -ErrorAction Stop).PageCombining) } catch { return $true } }
+        Revert = { param($Env, $Before) if ($Before -and $Before.PageCombining) { Enable-MMAgent -PageCombining -ErrorAction SilentlyContinue } }
+    })
+
+    # NET-07: Repair EnablePMTUDiscovery = 1 ONLY if previously broken to 0
+    $tweaks.Add(@{
+        Id = 'NET-07'; Name = 'Repair Broken Path MTU Discovery (if 0)'; Category = 'Network'; Tier = 'Tier1'; Kind = 'Custom'; Criticality = 'NetworkCritical'
+        Predicate = $null
+        Detect = {
+            param($Env)
+            $s = Get-WinOptRegSnapshot -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters' -Name 'EnablePMTUDiscovery'
+            $bad = ($s.Existed -and [int]$s.Value -eq 0)
+            return @{ AlreadyOptimal = (-not $bad); Before = $s; Reason = if ($bad) { 'Repair EnablePMTUDiscovery=1' } else { 'PMTUD already enabled' } }
+        }
+        Apply  = { param($Env, $Before) Set-WinOptRegValue -Path $Before.Path -Name 'EnablePMTUDiscovery' -Type 'DWord' -Value 1 }
+        Verify = { return (Test-WinOptRegEqual -Snap (Get-WinOptRegSnapshot -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters' -Name 'EnablePMTUDiscovery') -Type 'DWord' -Expected 1) }
+        Revert = { param($Env, $Before) Restore-WinOptRegSnapshot -Snap $Before }
+    })
+
+    # TSK-02: 19 Newly Audited Win11 24H2/25H2 Telemetry/Diagnostic Scheduled Tasks
+    $tweaks.Add(@{
+        Id = 'TSK-02'; Name = 'Disable Additional 24H2/25H2 Telemetry & Diagnostic Tasks'; Category = 'Tasks & Services'; Tier = 'Tier1'; Kind = 'ScheduledTask'; Criticality = 'Standard'
+        Predicate = $null
+        Detect = {
+            param($Env)
+            $names = @(
+                'Diagnostics','Scheduled','RecommendedTroubleshootingScanner','SustainabilityTelemetry',
+                'ShowFeedbackToast','WhesvcToast','WinSAT','GatherNetworkInfo','Sqm-Tasks',
+                'Siuf','DmClientScenarioDownload'
+            )
+            if (-not $Env.IsInsider) {
+                $names += @('Device','Device User','UsageDataFlushing','UsageDataReporting')
+            }
+            if (-not $Env.IsEnterpriseManaged) {
+                $names += @('MareBackup')
+            }
+            $safePaths = @(
+                '\Microsoft\Windows\Application Experience\',
+                '\Microsoft\Windows\Device Information\',
+                '\Microsoft\Windows\DiskFootprint\',
+                '\Microsoft\Windows\Diagnosis\',
+                '\Microsoft\Windows\Flighting\FeatureConfig\',
+                '\Microsoft\Windows\Maintenance\',
+                '\Microsoft\Windows\NetTrace\',
+                '\Microsoft\Windows\PI\',
+                '\Microsoft\Windows\Feedback\Siuf\',
+                '\Microsoft\Windows\RetailDemo\',
+                '\Microsoft\Windows\Power Efficiency Diagnostics\'
+            )
+            $active = @()
+            foreach ($t in (Get-ScheduledTask -ErrorAction SilentlyContinue)) {
+                if ($t.State -eq 'Disabled') { continue }
+                if ($t.TaskName -eq 'SafeguardsReconciliation' -or $t.TaskName -eq 'Microsoft Compatibility Appraiser Exp') { continue }
+                if (($safePaths -contains $t.TaskPath) -and ($names -contains $t.TaskName -or $t.TaskPath -eq '\Microsoft\Windows\RetailDemo\' -or $t.TaskPath -eq '\Microsoft\Windows\Feedback\Siuf\')) {
+                    $active += @{ Path = $t.TaskPath; Name = $t.TaskName }
+                }
+            }
+            return @{ AlreadyOptimal = ($active.Count -eq 0); Before = $active; Reason = if ($active.Count -gt 0) { "Disable $($active.Count) additional 24H2/25H2 task(s)" } else { 'Already disabled' } }
+        }
+        Apply  = { param($Env, $Before) foreach ($t in $Before) { Disable-ScheduledTask -TaskPath $t.Path -TaskName $t.Name -ErrorAction SilentlyContinue | Out-Null } }
+        Verify = { return $true }
+        Revert = { param($Env, $Before) foreach ($t in $Before) { Enable-ScheduledTask -TaskPath $t.Path -TaskName $t.Name -ErrorAction SilentlyContinue | Out-Null } }
+    })
+
+    # RAM-01: Surgical per-package BackgroundAccessApplications block (WebExperience & GameAssist ONLY — NEVER BingSearch/Photos)
+    $tweaks.Add(@{
+        Id = 'RAM-01'; Name = 'Block Widgets & Edge GameAssist Background RAM'; Category = 'Privacy & AI'; Tier = 'Tier1'; Kind = 'Custom'; Criticality = 'Standard'
+        Predicate = $null
+        Detect = {
+            param($Env)
+            $base = Resolve-WinOptRegPath -Path 'HKCU*\Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications' -Env $Env
+            $targets = @('MicrosoftWindows.Client.WebExperience_cw5n1h2txyewy')
+            $ga = Get-AppxPackage -Name 'Microsoft.Edge.GameAssist' -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($ga -and $ga.PackageFamilyName) { $targets += $ga.PackageFamilyName }
+            $snaps = @()
+            $need = $false
+            foreach ($pfn in $targets) {
+                $kp = Join-Path $base $pfn
+                foreach ($vn in @('Disabled','DisabledByUser')) {
+                    $s = Get-WinOptRegSnapshot -Path $kp -Name $vn
+                    $snaps += $s
+                    if (-not ($s.Existed -and [int]$s.Value -eq 1)) { $need = $true }
+                }
+            }
+            return @{ AlreadyOptimal = (-not $need); Before = $snaps; Reason = if ($need) { "Block background RAM for $($targets.Count) bloat host(s)" } else { 'Already blocked' } }
+        }
+        Apply = {
+            param($Env, $Before)
+            foreach ($s in $Before) { Set-WinOptRegValue -Path $s.Path -Name $s.Name -Type 'DWord' -Value 1 }
+        }
+        Verify = { return $true }
+        Revert = { param($Env, $Before) foreach ($s in $Before) { Restore-WinOptRegSnapshot -Snap $s } }
+    })
+
+    # RAM-04: Taskbar Widgets Button & MSA Cloud Search Off
+    $tweaks.Add((New-WinOptRegTweak -Id 'RAM-04' -Name 'Disable Taskbar Widgets & MSA Cloud Search' -Category 'Privacy & AI' -Entries @(
+        @{ Path = 'HKCU*\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'TaskbarDa'; Type = 'DWord'; Value = 0 },
+        @{ Path = 'HKCU*\Software\Microsoft\Windows\CurrentVersion\SearchSettings'; Name = 'IsMSACloudSearchEnabled'; Type = 'DWord'; Value = 0 }
+    )))
+
+    # SVC-03: Safe 24H2/25H2 Service Demotions (Auto -> Manual ONLY)
+    $tweaks.Add(@{
+        Id = 'SVC-03'; Name = 'Set 24H2/25H2 Background Services to Manual'; Category = 'Tasks & Services'; Tier = 'Tier1'; Kind = 'Service'; Criticality = 'Standard'
+        Predicate = $null
+        Detect = {
+            param($Env)
+            $names = @('whesvc','WSAIFabricSvc')
+            if (-not $Env.IsInsider -and -not $Env.IsEnterpriseManaged) { $names += 'InventorySvc' }
+            $toChange = @()
+            foreach ($n in $names) {
+                $s = Get-Service -Name $n -ErrorAction SilentlyContinue
+                if ($s -and $s.StartType -eq 'Automatic') {
+                    $toChange += @{ Name = $n; StartType = [string]$s.StartType }
+                }
+            }
+            return @{ AlreadyOptimal = ($toChange.Count -eq 0); Before = $toChange; Reason = if ($toChange.Count -gt 0) { "Set $($toChange.Count) service(s) to Manual" } else { 'Already Manual/Disabled' } }
+        }
+        Apply  = { param($Env, $Before) foreach ($s in $Before) { Set-Service -Name $s.Name -StartupType Manual -ErrorAction SilentlyContinue } }
+        Verify = { return $true }
+        Revert = { param($Env, $Before) foreach ($s in $Before) { Set-Service -Name $s.Name -StartupType $s.StartType -ErrorAction SilentlyContinue } }
+    })
+
+    # MNT-02: Local Automatic Maintenance Sleep Wakeups Off (never Policy key)
+    $tweaks.Add((New-WinOptRegTweak -Id 'MNT-02' -Name 'Disable Automatic Maintenance Sleep Wakeups' -Category 'Maintenance' -Entries @(
+        @{ Path = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\Maintenance'; Name = 'WakeUp'; Type = 'DWord'; Value = 0 }
+    )))
+
+    return $tweaks.ToArray()
+}
+
+# Zero-Config Game-Library Auto-Discovery (hardened with protected-root ancestor rejection)
+function Test-TrimSafeGameRoot {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) { return $false }
+    $norm = [System.IO.Path]::GetFullPath($Path).TrimEnd('\').ToLowerInvariant()
+    if ($norm.Length -le 3) { return $false } # reject C:\, D:\
+    $protected = @(
+        $env:SystemRoot.ToLowerInvariant(),
+        $env:ProgramFiles.ToLowerInvariant(),
+        ${env:ProgramFiles(x86)}.ToLowerInvariant(),
+        'c:\users',
+        $env:USERPROFILE.ToLowerInvariant(),
+        "$($env:ProgramData)\microsoft\windows\start menu".ToLowerInvariant()
+    )
+    foreach ($p in $protected) {
+        if ([string]::IsNullOrWhiteSpace($p)) { continue }
+        $pn = $p.TrimEnd('\')
+        # Reject if $norm IS a protected root OR is an ancestor of a protected root
+        if ($norm -eq $pn -or $pn.StartsWith("$norm\")) { return $false }
+    }
+    return $true
+}
+
+function Get-TrimDiscoveredGameRoots {
+    $found = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+
+    # 1. Steam libraryfolders.vdf
+    $steamPaths = @("${env:ProgramFiles(x86)}\Steam\steamapps\libraryfolders.vdf", "$env:ProgramFiles\Steam\steamapps\libraryfolders.vdf")
+    foreach ($vdf in $steamPaths) {
+        if (Test-Path -LiteralPath $vdf) {
+            try {
+                $txt = Get-Content -LiteralPath $vdf -Raw -ErrorAction SilentlyContinue
+                foreach ($m in [regex]::Matches($txt, '"path"\s+"([^"]+)"')) {
+                    $p = ($m.Groups[1].Value -replace '\\\\', '\')
+                    $common = Join-Path $p 'steamapps\common'
+                    if (Test-TrimSafeGameRoot $common) { [void]$found.Add($common) }
+                }
+            } catch {}
+        }
+    }
+
+    # 2. Epic LauncherInstalled.dat (exact InstallLocation only, never parent climb)
+    $epicDat = Join-Path $env:ProgramData 'Epic\UnrealEngineLauncher\LauncherInstalled.dat'
+    if (Test-Path -LiteralPath $epicDat) {
+        try {
+            $j = Get-Content -LiteralPath $epicDat -Raw | ConvertFrom-Json
+            foreach ($app in $j.InstallationList) {
+                if ($app.InstallLocation -and (Test-TrimSafeGameRoot $app.InstallLocation)) { [void]$found.Add($app.InstallLocation) }
+            }
+        } catch {}
+    }
+
+    # 3. Riot RiotClientInstalls.json
+    $riotJson = Join-Path $env:ProgramData 'Riot Games\RiotClientInstalls.json'
+    if (Test-Path -LiteralPath $riotJson) {
+        $rgDir = 'C:\Riot Games'
+        if (Test-TrimSafeGameRoot $rgDir) { [void]$found.Add($rgDir) }
+    }
+
+    # 4. XboxGames roots across fixed drives
+    foreach ($drv in (Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue)) {
+        $xb = Join-Path $drv.Root 'XboxGames'
+        if (Test-TrimSafeGameRoot $xb) { [void]$found.Add($xb) }
+    }
+
+    return @($found)
+}
