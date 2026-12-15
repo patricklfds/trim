@@ -167,6 +167,7 @@ function Show-WinOptExecutiveSummary {
         [array]$HealthChecks,
         [array]$Advisories,
         [long]$TotalMs,
+        [object]$Delta = $null,
         [switch]$IsDryRun
     )
     $b   = Get-UiStyle 'Bold'
@@ -267,6 +268,11 @@ function Show-WinOptExecutiveSummary {
     Write-UiRule
     $secStr = "{0:N1}s" -f ($TotalMs / 1000.0)
     Write-UiLine ("  ${m}completed in $w$secStr$rst   ${dim}$dot$rst   ${m}undo anytime:$rst ${t}re-run trim and press [R]$rst")
+    if ($Delta -and (-not $IsDryRun)) {
+        $ramDiff = [math]::Round(($Delta.PostRamGb - $Delta.PreRamGb), 2)
+        $ramSign = if ($ramDiff -gt 0) { "+$ramDiff" } else { "$ramDiff" }
+        Write-UiLine ("  ${m}session delta:$rst ${t}RAM $($Delta.PreRamGb) -> $($Delta.PostRamGb) GB ($ramSign GB)$rst  ${dim}$dot$rst  ${t}procs $($Delta.PreProcs) -> $($Delta.PostProcs)$rst")
+    }
     if (-not $IsDryRun) {
         Write-UiLine ("  ${m}receipt:$rst ${t}$($script:WinOptLatestRpt)$rst")
     }
@@ -367,23 +373,36 @@ function Invoke-WinOptPreFlightPrompt {
 }
 
 function Invoke-WinOptInteractiveFooter {
-    param([string]$ReceiptText, [switch]$IsDryRun)
+    param([string]$ReceiptText, [array]$Advisories = @(), [switch]$IsDryRun)
     if ($Yes -or (-not $script:UiInteractive)) { return }
     $b   = Get-UiStyle 'Bold'
     $w   = Get-UiStyle 'White'
+    $t   = Get-UiStyle 'Text'
     $m   = Get-UiStyle 'Muted'
     $acc = Get-UiStyle 'Accent'
     $amb = Get-UiStyle 'Amber'
     $rst = Get-UiStyle 'Reset'
 
     Write-UiLine ''
+    $advHint  = if ($Advisories.Count -gt 0) { "   $b$w[A]$rst ${m}Advisories$rst" } else { '' }
     $openHint = if (-not $IsDryRun) { "   $b$w[O]$rst ${m}Open report$rst" } else { '' }
     $rebHint  = if (-not $IsDryRun) { "   $b$w[R]$rst ${m}Reboot now$rst" } else { '' }
-    Write-UiLine ("  $b$w[L]$rst ${m}Full log$rst$openHint$rebHint   $b$w[Q]$rst ${m}Exit$rst")
+    Write-UiLine ("  $b$w[L]$rst ${m}Full log$rst$advHint$openHint$rebHint   $b$w[Q]$rst ${m}Exit$rst")
 
     while ($true) {
         $key = [Console]::ReadKey($true)
         switch ($key.Key) {
+            'A' {
+                if ($Advisories.Count -gt 0) {
+                    Write-UiLine ''
+                    Write-UiLine ("  $m$b" + 'FULL ADVISORY DETAILS' + $rst)
+                    foreach ($a in $Advisories) {
+                        $ac = if ($a.Severity -eq 'WARN') { $amb } else { $acc }
+                        Write-UiLine ("  $ac[$($a.Id)/$($a.Severity)]$rst $t$($a.Message)$rst")
+                    }
+                    Write-UiLine ("`n  $b$w[L]$rst ${m}Full log$rst$openHint$rebHint   $b$w[Q]$rst ${m}Exit$rst")
+                }
+            }
             'L' {
                 Write-UiLine ''
                 Write-UiLine $ReceiptText
@@ -626,10 +645,13 @@ function Invoke-WinOptMain {
             ($_.Tier -eq 'Tier1') -or ($_.Tier -eq 'Tier2A') -or ($AllOptIn) -or ($optSet.Contains($_.Id))
         })
 
-        # Phase 2: Pre-flight health baseline
+        # Phase 2: Pre-flight health baseline (reuses Probe cache for speed) + lightweight RAM/proc snapshot
         $sw.Restart()
         Write-UiPhaseStart 'Capturing pre-flight health baseline...'
-        $preHealth = Get-WinOptHealthSnapshot -Env $envInfo
+        $preHealth = Get-WinOptHealthSnapshot -Env $envInfo -UseCache
+        $preProcs = ([System.Diagnostics.Process]::GetProcesses()).Count
+        $preOsMem = Get-CimInstance Win32_OperatingSystem
+        $preRamGb = [math]::Round((($preOsMem.TotalVisibleMemorySize - $preOsMem.FreePhysicalMemory) / 1MB), 2)
         $sw.Stop()
         Write-UiPhaseDone -Label 'Pre-flight health baseline' -ElapsedMs $sw.ElapsedMilliseconds
 
@@ -669,9 +691,13 @@ function Invoke-WinOptMain {
         # Phase 5: Post-flight health & advisories
         $sw.Restart()
         Write-UiPhaseStart 'Running 6-point health verification & advisories...'
-        $postHealth = Get-WinOptHealthSnapshot -Env $envInfo
+        $postHealth = Get-WinOptHealthSnapshot -Env $envInfo -UseCache:$DryRun
         $healthDelta = Compare-WinOptHealth -Pre $preHealth -Post $postHealth -RestoreResult $rpRes -IsDryRun:$DryRun
         $advisories = Get-WinOptAdvisories -Env $envInfo
+        $postProcs = ([System.Diagnostics.Process]::GetProcesses()).Count
+        $postOsMem = Get-CimInstance Win32_OperatingSystem
+        $postRamGb = [math]::Round((($postOsMem.TotalVisibleMemorySize - $postOsMem.FreePhysicalMemory) / 1MB), 2)
+        $deltaObj = [PSCustomObject]@{ PreProcs = $preProcs; PostProcs = $postProcs; PreRamGb = $preRamGb; PostRamGb = $postRamGb }
         $sw.Stop()
         Write-UiPhaseDone -Label '6-point health verification & advisories' -ElapsedMs $sw.ElapsedMilliseconds
 
@@ -683,8 +709,8 @@ function Invoke-WinOptMain {
             [System.IO.File]::WriteAllText($script:WinOptLatestRpt, $receipt, [System.Text.UTF8Encoding]::new($false))
         }
 
-        Show-WinOptExecutiveSummary -Env $envInfo -Results $results.ToArray() -HealthChecks $healthDelta -Advisories $advisories -TotalMs $totalSw.ElapsedMilliseconds -IsDryRun:$DryRun
-        Invoke-WinOptInteractiveFooter -ReceiptText $receipt -IsDryRun:$DryRun
+        Show-WinOptExecutiveSummary -Env $envInfo -Results $results.ToArray() -HealthChecks $healthDelta -Advisories $advisories -TotalMs $totalSw.ElapsedMilliseconds -Delta $deltaObj -IsDryRun:$DryRun
+        Invoke-WinOptInteractiveFooter -ReceiptText $receipt -Advisories $advisories -IsDryRun:$DryRun
         return 0
     } catch {
         Restore-WinOptCursor

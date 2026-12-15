@@ -165,10 +165,39 @@ function Get-WinOptEnvironment {
         if ($bl) { $bitLockerActive = $true }
     } catch {}
 
-    # Anti-Cheat detection
+    # Anti-Cheat detection + Single-pass system caches (eliminates 50+ redundant WMI/CIM/AppX calls)
+    $svcMap = @{}
+    foreach ($sv in (Get-Service -ErrorAction SilentlyContinue)) { $svcMap[$sv.Name] = $sv }
     $antiCheats = @()
     foreach ($ac in @('vgk','vgc','FACEIT','EasyAntiCheat','EasyAntiCheat_EOS','BEService','EAAntiCheatService','randgrid')) {
-        if (Get-Service -Name $ac -ErrorAction SilentlyContinue) { $antiCheats += $ac }
+        if ($svcMap.ContainsKey($ac)) { $antiCheats += $ac }
+    }
+
+    $taskMap = @{}
+    foreach ($tk in (Get-ScheduledTask -ErrorAction SilentlyContinue)) {
+        $taskMap["$($tk.TaskPath)$($tk.TaskName)"] = $tk
+    }
+
+    $userAppx = if ($interactiveSid -and $interactiveSid -ne $currentSid) {
+        @(Get-AppxPackage -User $interactiveSid -ErrorAction SilentlyContinue | Where-Object { $null -ne $_ })
+    } else {
+        @(Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object { $null -ne $_ })
+    }
+    $provAppx = if (Test-WinOptIsAdmin) {
+        @(Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Where-Object { $null -ne $_ })
+    } else { @() }
+
+    $upNics = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' })
+    $pnpOk  = @(Get-PnpDevice -Status OK -ErrorAction SilentlyContinue)
+
+    $cache = [PSCustomObject]@{
+        Services      = $svcMap
+        Tasks         = $taskMap
+        UserAppx      = $userAppx
+        ProvAppx      = $provAppx
+        UpNics        = $upNics
+        PnpOk         = $pnpOk
+        PhysicalDisks = $disks
     }
 
     return [PSCustomObject]@{
@@ -215,5 +244,6 @@ function Get-WinOptEnvironment {
         IsRdpActive                 = $isRdpActive
         BitLockerActive             = $bitLockerActive
         AntiCheats                  = $antiCheats
+        Cache                       = $cache
     }
 }

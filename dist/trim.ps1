@@ -22,7 +22,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-$script:WinOptVersion     = '3.0.0'
+$script:WinOptVersion     = '3.1.0'
 $script:WinOptRootDir     = Join-Path $env:ProgramData 'trim'
 $script:WinOptSnapDir     = Join-Path $script:WinOptRootDir 'snapshots'
 $script:WinOptReportDir   = Join-Path $script:WinOptRootDir 'reports'
@@ -635,10 +635,39 @@ function Get-WinOptEnvironment {
         if ($bl) { $bitLockerActive = $true }
     } catch {}
 
-    # Anti-Cheat detection
+    # Anti-Cheat detection + Single-pass system caches (eliminates 50+ redundant WMI/CIM/AppX calls)
+    $svcMap = @{}
+    foreach ($sv in (Get-Service -ErrorAction SilentlyContinue)) { $svcMap[$sv.Name] = $sv }
     $antiCheats = @()
     foreach ($ac in @('vgk','vgc','FACEIT','EasyAntiCheat','EasyAntiCheat_EOS','BEService','EAAntiCheatService','randgrid')) {
-        if (Get-Service -Name $ac -ErrorAction SilentlyContinue) { $antiCheats += $ac }
+        if ($svcMap.ContainsKey($ac)) { $antiCheats += $ac }
+    }
+
+    $taskMap = @{}
+    foreach ($tk in (Get-ScheduledTask -ErrorAction SilentlyContinue)) {
+        $taskMap["$($tk.TaskPath)$($tk.TaskName)"] = $tk
+    }
+
+    $userAppx = if ($interactiveSid -and $interactiveSid -ne $currentSid) {
+        @(Get-AppxPackage -User $interactiveSid -ErrorAction SilentlyContinue | Where-Object { $null -ne $_ })
+    } else {
+        @(Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object { $null -ne $_ })
+    }
+    $provAppx = if (Test-WinOptIsAdmin) {
+        @(Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Where-Object { $null -ne $_ })
+    } else { @() }
+
+    $upNics = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' })
+    $pnpOk  = @(Get-PnpDevice -Status OK -ErrorAction SilentlyContinue)
+
+    $cache = [PSCustomObject]@{
+        Services      = $svcMap
+        Tasks         = $taskMap
+        UserAppx      = $userAppx
+        ProvAppx      = $provAppx
+        UpNics        = $upNics
+        PnpOk         = $pnpOk
+        PhysicalDisks = $disks
     }
 
     return [PSCustomObject]@{
@@ -685,6 +714,7 @@ function Get-WinOptEnvironment {
         IsRdpActive                 = $isRdpActive
         BitLockerActive             = $bitLockerActive
         AntiCheats                  = $antiCheats
+        Cache                       = $cache
     }
 }
 
@@ -1333,13 +1363,16 @@ function New-WinOptAppxTweak {
             if (-not (Test-WinOptAppxAllowedToRemove -PackageName $pat)) {
                 return @{ AlreadyOptimal = $false; SkipStatus = 'SKIPPED_GUARD'; SkipReason = 'Blocked by hard AppX allowlist'; Before = $null }
             }
-            $userPkgs = @()
-            if ($Env.InteractiveSid -and $Env.InteractiveSid -ne $Env.CurrentSid) {
-                $userPkgs = @(Get-AppxPackage -Name $pat -User $Env.InteractiveSid -ErrorAction SilentlyContinue)
+            $userPkgs = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) {
+                @($Env.Cache.UserAppx | Where-Object { $_.Name -like $pat })
+            } elseif ($Env.InteractiveSid -and $Env.InteractiveSid -ne $Env.CurrentSid) {
+                @(Get-AppxPackage -Name $pat -User $Env.InteractiveSid -ErrorAction SilentlyContinue)
             } else {
-                $userPkgs = @(Get-AppxPackage -Name $pat -ErrorAction SilentlyContinue)
+                @(Get-AppxPackage -Name $pat -ErrorAction SilentlyContinue)
             }
-            $provPkgs = if (Test-WinOptIsAdmin) {
+            $provPkgs = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) {
+                @($Env.Cache.ProvAppx | Where-Object { $_.DisplayName -like $pat })
+            } elseif (Test-WinOptIsAdmin) {
                 @(Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like $pat })
             } else { @() }
             $userPkgs = @($userPkgs | Where-Object { $null -ne $_ })
@@ -1506,9 +1539,13 @@ function Get-WinOptTier1Tweaks {
         Predicate = { param($Env) if ($Env.HasNvidia) { @{ Eligible = $true; Reason = 'OK' } } else { @{ Eligible = $false; Reason = 'No NVIDIA GPU detected' } } }
         Detect = {
             param($Env)
-            $tasks = @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -like 'NvTmRep*' -or $_.TaskName -like 'NvTmMon*' })
+            $tasks = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) {
+                @($Env.Cache.Tasks.Values | Where-Object { $_.TaskName -like 'NvTmRep*' -or $_.TaskName -like 'NvTmMon*' })
+            } else {
+                @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -like 'NvTmRep*' -or $_.TaskName -like 'NvTmMon*' })
+            }
             $enabledTasks = @($tasks | Where-Object { $_.State -ne 'Disabled' } | ForEach-Object { @{ Path = $_.TaskPath; Name = $_.TaskName } })
-            $svc = Get-Service -Name 'NvTelemetryContainer' -ErrorAction SilentlyContinue
+            $svc = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) { $Env.Cache.Services['NvTelemetryContainer'] } else { Get-Service -Name 'NvTelemetryContainer' -ErrorAction SilentlyContinue }
             $svcChange = ($null -ne $svc -and $svc.StartType -ne 'Disabled')
             $need = ($enabledTasks.Count -gt 0 -or $svcChange)
             return @{
@@ -1670,7 +1707,11 @@ function Get-WinOptTier1Tweaks {
             param($Env)
             $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
             $snaps = @()
-            $pnpDisks = @(Get-PnpDevice -Class DiskDrive -Status OK -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match '^(SCSI|NVME|IDE)\\' })
+            $pnpDisks = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) {
+                @($Env.Cache.PnpOk | Where-Object { $_.Class -eq 'DiskDrive' -and $_.InstanceId -match '^(SCSI|NVME|IDE)\\' })
+            } else {
+                @(Get-PnpDevice -Class DiskDrive -Status OK -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match '^(SCSI|NVME|IDE)\\' })
+            }
             foreach ($pnp in $pnpDisks) {
                 if (-not $seen.Add($pnp.InstanceId)) { continue }
                 $dp = "HKLM:\SYSTEM\CurrentControlSet\Enum\$($pnp.InstanceId)\Device Parameters\Disk"
@@ -1683,7 +1724,11 @@ function Get-WinOptTier1Tweaks {
         }
         Apply  = { param($Env, $Before) foreach ($s in $Before) { Set-WinOptRegValue -Path $s.Path -Name 'UserWriteCacheSetting' -Type 'DWord' -Value 1 } }
         Verify = {
-            $pnpDisks = @(Get-PnpDevice -Class DiskDrive -Status OK -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match '^(SCSI|NVME|IDE)\\' })
+            $pnpDisks = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) {
+                @($Env.Cache.PnpOk | Where-Object { $_.Class -eq 'DiskDrive' -and $_.InstanceId -match '^(SCSI|NVME|IDE)\\' })
+            } else {
+                @(Get-PnpDevice -Class DiskDrive -Status OK -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match '^(SCSI|NVME|IDE)\\' })
+            }
             foreach ($pnp in $pnpDisks) {
                 $dp = "HKLM:\SYSTEM\CurrentControlSet\Enum\$($pnp.InstanceId)\Device Parameters\Disk"
                 if (Test-Path $dp) {
@@ -1737,8 +1782,8 @@ function Get-WinOptTier1Tweaks {
         Predicate = { param($Env) if ($Env.SysDiskIsSsd) { @{ Eligible = $true; Reason = 'OK' } } else { @{ Eligible = $false; Reason = 'SSD/NVMe only' } } }
         Detect = {
             param($Env)
-            $svc = Get-Service -Name 'defragsvc' -ErrorAction SilentlyContinue
-            $task = Get-ScheduledTask -TaskPath '\Microsoft\Windows\Defrag\' -TaskName 'ScheduledDefrag' -ErrorAction SilentlyContinue
+            $svc = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) { $Env.Cache.Services['defragsvc'] } else { Get-Service -Name 'defragsvc' -ErrorAction SilentlyContinue }
+            $task = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) { $Env.Cache.Tasks['\Microsoft\Windows\Defrag\ScheduledDefrag'] } else { Get-ScheduledTask -TaskPath '\Microsoft\Windows\Defrag\' -TaskName 'ScheduledDefrag' -ErrorAction SilentlyContinue }
             $svcBad = ($null -ne $svc -and $svc.StartType -eq 'Disabled')
             $taskBad = ($null -ne $task -and $task.State -eq 'Disabled')
             return @{
@@ -1753,8 +1798,8 @@ function Get-WinOptTier1Tweaks {
             if ($Before.TaskBad) { Enable-ScheduledTask -TaskPath '\Microsoft\Windows\Defrag\' -TaskName 'ScheduledDefrag' -ErrorAction Stop | Out-Null }
         }
         Verify = {
-            $svc = Get-Service -Name 'defragsvc' -ErrorAction SilentlyContinue
-            $task = Get-ScheduledTask -TaskPath '\Microsoft\Windows\Defrag\' -TaskName 'ScheduledDefrag' -ErrorAction SilentlyContinue
+            $svc = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) { $Env.Cache.Services['defragsvc'] } else { Get-Service -Name 'defragsvc' -ErrorAction SilentlyContinue }
+            $task = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) { $Env.Cache.Tasks['\Microsoft\Windows\Defrag\ScheduledDefrag'] } else { Get-ScheduledTask -TaskPath '\Microsoft\Windows\Defrag\' -TaskName 'ScheduledDefrag' -ErrorAction SilentlyContinue }
             return ((-not $svc -or $svc.StartType -ne 'Disabled') -and (-not $task -or $task.State -ne 'Disabled'))
         }
         Revert = {
@@ -1857,7 +1902,11 @@ function Get-WinOptTier1Tweaks {
         Predicate = { param($Env) if ($Env.IsRdpActive) { @{ Eligible = $false; Reason = 'Skipped during active RDP/SSH session' } } else { @{ Eligible = $true; Reason = 'OK' } } }
         Detect = {
             param($Env)
-            $wifi = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and ($_.PhysicalMediaType -match '802\.11|Wireless' -or $_.MediaType -match '802\.11') })
+            $wifi = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) {
+                @($Env.Cache.UpNics | Where-Object { $_.PhysicalMediaType -match '802\.11|Wireless' -or $_.MediaType -match '802\.11' })
+            } else {
+                @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and ($_.PhysicalMediaType -match '802\.11|Wireless' -or $_.MediaType -match '802\.11') })
+            }
             if ($wifi.Count -eq 0) { return @{ AlreadyOptimal = $true; Before = @(); Reason = 'No active Wi-Fi adapter' } }
             $toFix = @()
             foreach ($w in $wifi) {
@@ -1880,7 +1929,11 @@ function Get-WinOptTier1Tweaks {
             }
         }
         Verify = {
-            $wifi = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and ($_.PhysicalMediaType -match '802\.11|Wireless' -or $_.MediaType -match '802\.11') })
+            $wifi = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) {
+                @($Env.Cache.UpNics | Where-Object { $_.PhysicalMediaType -match '802\.11|Wireless' -or $_.MediaType -match '802\.11' })
+            } else {
+                @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and ($_.PhysicalMediaType -match '802\.11|Wireless' -or $_.MediaType -match '802\.11') })
+            }
             foreach ($w in $wifi) {
                 $rsc = Get-NetAdapterRsc -Name $w.Name -ErrorAction SilentlyContinue
                 if ($rsc -and $rsc.IPv4Enabled) { return $false }
@@ -1906,7 +1959,11 @@ function Get-WinOptTier1Tweaks {
         Predicate = { param($Env) if ($Env.IsRdpActive) { @{ Eligible = $false; Reason = 'Skipped during active RDP/SSH session' } } else { @{ Eligible = $true; Reason = 'OK' } } }
         Detect = {
             param($Env)
-            $eth = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and $_.PhysicalMediaType -notmatch '802\.11|Wireless' -and $_.MediaType -notmatch '802\.11' })
+            $eth = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) {
+                @($Env.Cache.UpNics | Where-Object { $_.PhysicalMediaType -notmatch '802\.11|Wireless' -and $_.MediaType -notmatch '802\.11' })
+            } else {
+                @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and $_.PhysicalMediaType -notmatch '802\.11|Wireless' -and $_.MediaType -notmatch '802\.11' })
+            }
             if ($eth.Count -eq 0) { return @{ AlreadyOptimal = $true; Before = @(); Reason = 'No active Ethernet adapter' } }
             $keywords = @('*EEE','EEE','AdvancedEEE','EEELinkAdvertisement','GreenEthernet','EnableGreenEthernet','PowerSavingMode','ULPMode','GigabitLite','GigaLite','AutoDisableGigabit','DMACoalescing')
             $changes = @()
@@ -1932,7 +1989,11 @@ function Get-WinOptTier1Tweaks {
             foreach ($a in $touched) { Restart-NetAdapter -Name $a -ErrorAction SilentlyContinue }
         }
         Verify = {
-            $eth = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and $_.PhysicalMediaType -notmatch '802\.11|Wireless' -and $_.MediaType -notmatch '802\.11' })
+            $eth = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) {
+                @($Env.Cache.UpNics | Where-Object { $_.PhysicalMediaType -notmatch '802\.11|Wireless' -and $_.MediaType -notmatch '802\.11' })
+            } else {
+                @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and $_.PhysicalMediaType -notmatch '802\.11|Wireless' -and $_.MediaType -notmatch '802\.11' })
+            }
             $keywords = @('*EEE','EEE','AdvancedEEE','EEELinkAdvertisement','GreenEthernet','EnableGreenEthernet','PowerSavingMode','ULPMode','GigabitLite','GigaLite','AutoDisableGigabit','DMACoalescing')
             foreach ($n in $eth) {
                 foreach ($p in (Get-NetAdapterAdvancedProperty -Name $n.Name -ErrorAction SilentlyContinue | Where-Object { $keywords -contains $_.RegistryKeyword })) {
@@ -2164,7 +2225,9 @@ function Get-WinOptTier1Tweaks {
             $base = Resolve-WinOptRegPath -Path 'HKCU*\Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications' -Env $Env
             $targets = @()
             if ($Env.IsWin11) { $targets += 'MicrosoftWindows.Client.WebExperience_cw5n1h2txyewy' }
-            $ga = if ($Env.InteractiveSid -and $Env.InteractiveSid -ne $Env.CurrentSid) {
+            $ga = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) {
+                $Env.Cache.UserAppx | Where-Object { $_.Name -eq 'Microsoft.Edge.GameAssist' } | Select-Object -First 1
+            } elseif ($Env.InteractiveSid -and $Env.InteractiveSid -ne $Env.CurrentSid) {
                 Get-AppxPackage -Name 'Microsoft.Edge.GameAssist' -User $Env.InteractiveSid -ErrorAction SilentlyContinue | Select-Object -First 1
             } else {
                 Get-AppxPackage -Name 'Microsoft.Edge.GameAssist' -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -2241,7 +2304,7 @@ function Get-WinOptTier1Tweaks {
             )
             $active = @()
             foreach ($p in $pairs) {
-                $t = Get-ScheduledTask -TaskPath $p.Path -TaskName $p.Name -ErrorAction SilentlyContinue
+                $t = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) { $Env.Cache.Tasks["$($p.Path)$($p.Name)"] } else { Get-ScheduledTask -TaskPath $p.Path -TaskName $p.Name -ErrorAction SilentlyContinue }
                 if ($t -and $t.State -ne 'Disabled') { $active += $p }
             }
             return @{ AlreadyOptimal = ($active.Count -eq 0); Before = $active; Reason = if ($active.Count -gt 0) { "Disable $($active.Count) core telemetry task(s)" } else { 'All core telemetry tasks disabled' } }
@@ -2285,7 +2348,7 @@ function Get-WinOptTier1Tweaks {
             }
             $active = @()
             foreach ($p in $pairs) {
-                $t = Get-ScheduledTask -TaskPath $p.Path -TaskName $p.Name -ErrorAction SilentlyContinue
+                $t = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) { $Env.Cache.Tasks["$($p.Path)$($p.Name)"] } else { Get-ScheduledTask -TaskPath $p.Path -TaskName $p.Name -ErrorAction SilentlyContinue }
                 if ($t -and $t.State -ne 'Disabled') { $active += $p }
             }
             return @{ AlreadyOptimal = ($active.Count -eq 0); Before = $active; Reason = if ($active.Count -gt 0) { "Disable $($active.Count) additional 24H2/25H2 task(s)" } else { 'Already disabled' } }
@@ -2343,7 +2406,7 @@ function Get-WinOptTier1Tweaks {
             if (-not $Env.IsEnterpriseManaged) { $names += 'dmwappushservice' }
             $toChange = @()
             foreach ($n in $names) {
-                $s = Get-Service -Name $n -ErrorAction SilentlyContinue
+                $s = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) { $Env.Cache.Services[$n] } else { Get-Service -Name $n -ErrorAction SilentlyContinue }
                 if ($s -and $s.StartType -ne 'Disabled') { $toChange += @{ Name = $n; StartType = [string]$s.StartType } }
             }
             return @{ AlreadyOptimal = ($toChange.Count -eq 0); Before = $toChange; Reason = if ($toChange.Count -gt 0) { "Disable $($toChange.Count) telemetry/bloat service(s)" } else { 'Already disabled' } }
@@ -2376,7 +2439,7 @@ function Get-WinOptTier1Tweaks {
             $names = @('TrkWks','WerSvc','lfsvc','wisvc')
             $toChange = @()
             foreach ($n in $names) {
-                $s = Get-Service -Name $n -ErrorAction SilentlyContinue
+                $s = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) { $Env.Cache.Services[$n] } else { Get-Service -Name $n -ErrorAction SilentlyContinue }
                 if ($s -and $s.StartType -eq 'Automatic') { $toChange += @{ Name = $n; StartType = [string]$s.StartType } }
             }
             return @{ AlreadyOptimal = ($toChange.Count -eq 0); Before = $toChange; Reason = if ($toChange.Count -gt 0) { "Set $($toChange.Count) service(s) to Manual" } else { 'Already Manual/Disabled' } }
@@ -2401,7 +2464,7 @@ function Get-WinOptTier1Tweaks {
             if (-not $Env.IsInsider -and -not $Env.IsEnterpriseManaged) { $names += 'InventorySvc' }
             $toChange = @()
             foreach ($n in $names) {
-                $s = Get-Service -Name $n -ErrorAction SilentlyContinue
+                $s = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) { $Env.Cache.Services[$n] } else { Get-Service -Name $n -ErrorAction SilentlyContinue }
                 if ($s -and $s.StartType -eq 'Automatic') { $toChange += @{ Name = $n; StartType = [string]$s.StartType } }
             }
             return @{ AlreadyOptimal = ($toChange.Count -eq 0); Before = $toChange; Reason = if ($toChange.Count -gt 0) { "Set $($toChange.Count) service(s) to Manual" } else { 'Already Manual/Disabled' } }
@@ -3378,25 +3441,26 @@ function Get-WinOptTier2Tweaks {
 # 6-Point Post-Flight Health Check & 13 Read-Only BIOS/Hardware/Network/App Advisories
 
 function Get-WinOptHealthSnapshot {
-    param([object]$Env)
-    $netUp = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' }).Count
+    param([object]$Env, [switch]$UseCache)
+    $hasCache = ($UseCache -and $Env -and $Env.PSObject.Properties['Cache'] -and $Env.Cache)
+    $netUp = if ($hasCache) { $Env.Cache.UpNics.Count } else { @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' }).Count }
     $dnsOk = $false
     if ($netUp -gt 0) {
         try { $dnsOk = ($null -ne (Resolve-DnsName -Name 'one.one.one.one' -Type A -QuickTimeout -ErrorAction Stop)) } catch {}
     }
-    $wd = Get-Service -Name 'WinDefend' -ErrorAction SilentlyContinue
+    $wd = if ($hasCache) { $Env.Cache.Services['WinDefend'] } else { Get-Service -Name 'WinDefend' -ErrorAction SilentlyContinue }
     $uac = Get-WinOptRegSnapshot -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name 'EnableLUA'
     $wuServices = @('wuauserv','UsoSvc','BITS','DoSvc','WaaSMedicSvc')
     $wuDisabled = @()
     foreach ($s in $wuServices) {
-        $svc = Get-Service -Name $s -ErrorAction SilentlyContinue
+        $svc = if ($hasCache) { $Env.Cache.Services[$s] } else { Get-Service -Name $s -ErrorAction SilentlyContinue }
         if ($svc -and $svc.StartType -eq 'Disabled') { $wuDisabled += $s }
     }
     $pnpErrors = @(Get-CimInstance Win32_PnPEntity -Filter "ConfigManagerErrorCode != 0" -ErrorAction SilentlyContinue |
         Where-Object { $_.PNPClass -in @('Display','MEDIA','AudioEndpoint','Net') } |
         ForEach-Object { "$($_.PNPClass):$($_.Name)($($_.ConfigManagerErrorCode))" })
-    $storePresent = ($null -ne (Get-AppxPackage -Name 'Microsoft.WindowsStore' -ErrorAction SilentlyContinue))
-    $gameBarPresent = ($null -ne (Get-AppxPackage -Name 'Microsoft.XboxGamingOverlay' -ErrorAction SilentlyContinue))
+    $storePresent = if ($hasCache) { (@($Env.Cache.UserAppx | Where-Object { $_.Name -eq 'Microsoft.WindowsStore' }).Count -gt 0) } else { ($null -ne (Get-AppxPackage -Name 'Microsoft.WindowsStore' -ErrorAction SilentlyContinue)) }
+    $gameBarPresent = if ($hasCache) { (@($Env.Cache.UserAppx | Where-Object { $_.Name -eq 'Microsoft.XboxGamingOverlay' }).Count -gt 0) } else { ($null -ne (Get-AppxPackage -Name 'Microsoft.XboxGamingOverlay' -ErrorAction SilentlyContinue)) }
 
     return [PSCustomObject]@{
         NetUpCount     = $netUp
@@ -3532,7 +3596,7 @@ function Get-WinOptAdvisories {
 
     # ADV-09: Network Link Bottleneck
     try {
-        $upNics = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' })
+        $upNics = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) { $Env.Cache.UpNics } else { @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' }) }
         foreach ($n in $upNics) {
             if ($n.PhysicalMediaType -notmatch '802\.11|Wireless' -and $n.LinkSpeed -match '^(\d+)\s*Mbps' -and [int]$Matches[1] -le 100) {
                 $adv.Add([PSCustomObject]@{ Id = 'ADV-09'; Severity = 'WARN'; Message = "Ethernet '$($n.Name)' linked at $($n.LinkSpeed). Check cable (Cat5e/Cat6) or router port." })
@@ -3600,14 +3664,17 @@ function Get-WinOptAdvisories {
 
     # ADV-17: Write-Cache Buffer Flushing Disabled Warning (Data-Loss Hazard)
     try {
-        foreach ($d in (Get-PhysicalDisk -ErrorAction SilentlyContinue | Where-Object { $_.BusType -in @('NVMe','SATA') })) {
-            $pnp = Get-PnpDevice -Class DiskDrive -Status OK -ErrorAction SilentlyContinue | Where-Object { $_.FriendlyName -eq $d.FriendlyName } | Select-Object -First 1
-            if (-not $pnp) { continue }
+        $pnpDisks = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) {
+            @($Env.Cache.PnpOk | Where-Object { $_.Class -eq 'DiskDrive' -and $_.InstanceId -match '^(SCSI|NVME|IDE)\\' })
+        } else {
+            @(Get-PnpDevice -Class DiskDrive -Status OK -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match '^(SCSI|NVME|IDE)\\' })
+        }
+        foreach ($pnp in $pnpDisks) {
             $dp = "HKLM:\SYSTEM\CurrentControlSet\Enum\$($pnp.InstanceId)\Device Parameters\Disk"
             if (Test-Path $dp) {
                 $cp = Get-WinOptRegSnapshot -Path $dp -Name 'CacheIsPowerProtected'
                 if ($cp.Existed -and [int]$cp.Value -eq 1) {
-                    $adv.Add([PSCustomObject]@{ Id = 'ADV-17'; Severity = 'WARN'; Message = "Disk '$($d.FriendlyName)' has write-cache buffer flushing disabled (data-loss risk on power cut)." })
+                    $adv.Add([PSCustomObject]@{ Id = 'ADV-17'; Severity = 'WARN'; Message = "Disk '$($pnp.FriendlyName)' has write-cache buffer flushing disabled (data-loss risk on power cut)." })
                 }
             }
         }
@@ -3916,6 +3983,7 @@ function Show-WinOptExecutiveSummary {
         [array]$HealthChecks,
         [array]$Advisories,
         [long]$TotalMs,
+        [object]$Delta = $null,
         [switch]$IsDryRun
     )
     $b   = Get-UiStyle 'Bold'
@@ -4016,6 +4084,11 @@ function Show-WinOptExecutiveSummary {
     Write-UiRule
     $secStr = "{0:N1}s" -f ($TotalMs / 1000.0)
     Write-UiLine ("  ${m}completed in $w$secStr$rst   ${dim}$dot$rst   ${m}undo anytime:$rst ${t}re-run trim and press [R]$rst")
+    if ($Delta -and (-not $IsDryRun)) {
+        $ramDiff = [math]::Round(($Delta.PostRamGb - $Delta.PreRamGb), 2)
+        $ramSign = if ($ramDiff -gt 0) { "+$ramDiff" } else { "$ramDiff" }
+        Write-UiLine ("  ${m}session delta:$rst ${t}RAM $($Delta.PreRamGb) -> $($Delta.PostRamGb) GB ($ramSign GB)$rst  ${dim}$dot$rst  ${t}procs $($Delta.PreProcs) -> $($Delta.PostProcs)$rst")
+    }
     if (-not $IsDryRun) {
         Write-UiLine ("  ${m}receipt:$rst ${t}$($script:WinOptLatestRpt)$rst")
     }
@@ -4116,23 +4189,36 @@ function Invoke-WinOptPreFlightPrompt {
 }
 
 function Invoke-WinOptInteractiveFooter {
-    param([string]$ReceiptText, [switch]$IsDryRun)
+    param([string]$ReceiptText, [array]$Advisories = @(), [switch]$IsDryRun)
     if ($Yes -or (-not $script:UiInteractive)) { return }
     $b   = Get-UiStyle 'Bold'
     $w   = Get-UiStyle 'White'
+    $t   = Get-UiStyle 'Text'
     $m   = Get-UiStyle 'Muted'
     $acc = Get-UiStyle 'Accent'
     $amb = Get-UiStyle 'Amber'
     $rst = Get-UiStyle 'Reset'
 
     Write-UiLine ''
+    $advHint  = if ($Advisories.Count -gt 0) { "   $b$w[A]$rst ${m}Advisories$rst" } else { '' }
     $openHint = if (-not $IsDryRun) { "   $b$w[O]$rst ${m}Open report$rst" } else { '' }
     $rebHint  = if (-not $IsDryRun) { "   $b$w[R]$rst ${m}Reboot now$rst" } else { '' }
-    Write-UiLine ("  $b$w[L]$rst ${m}Full log$rst$openHint$rebHint   $b$w[Q]$rst ${m}Exit$rst")
+    Write-UiLine ("  $b$w[L]$rst ${m}Full log$rst$advHint$openHint$rebHint   $b$w[Q]$rst ${m}Exit$rst")
 
     while ($true) {
         $key = [Console]::ReadKey($true)
         switch ($key.Key) {
+            'A' {
+                if ($Advisories.Count -gt 0) {
+                    Write-UiLine ''
+                    Write-UiLine ("  $m$b" + 'FULL ADVISORY DETAILS' + $rst)
+                    foreach ($a in $Advisories) {
+                        $ac = if ($a.Severity -eq 'WARN') { $amb } else { $acc }
+                        Write-UiLine ("  $ac[$($a.Id)/$($a.Severity)]$rst $t$($a.Message)$rst")
+                    }
+                    Write-UiLine ("`n  $b$w[L]$rst ${m}Full log$rst$openHint$rebHint   $b$w[Q]$rst ${m}Exit$rst")
+                }
+            }
             'L' {
                 Write-UiLine ''
                 Write-UiLine $ReceiptText
@@ -4375,10 +4461,13 @@ function Invoke-WinOptMain {
             ($_.Tier -eq 'Tier1') -or ($_.Tier -eq 'Tier2A') -or ($AllOptIn) -or ($optSet.Contains($_.Id))
         })
 
-        # Phase 2: Pre-flight health baseline
+        # Phase 2: Pre-flight health baseline (reuses Probe cache for speed) + lightweight RAM/proc snapshot
         $sw.Restart()
         Write-UiPhaseStart 'Capturing pre-flight health baseline...'
-        $preHealth = Get-WinOptHealthSnapshot -Env $envInfo
+        $preHealth = Get-WinOptHealthSnapshot -Env $envInfo -UseCache
+        $preProcs = ([System.Diagnostics.Process]::GetProcesses()).Count
+        $preOsMem = Get-CimInstance Win32_OperatingSystem
+        $preRamGb = [math]::Round((($preOsMem.TotalVisibleMemorySize - $preOsMem.FreePhysicalMemory) / 1MB), 2)
         $sw.Stop()
         Write-UiPhaseDone -Label 'Pre-flight health baseline' -ElapsedMs $sw.ElapsedMilliseconds
 
@@ -4418,9 +4507,13 @@ function Invoke-WinOptMain {
         # Phase 5: Post-flight health & advisories
         $sw.Restart()
         Write-UiPhaseStart 'Running 6-point health verification & advisories...'
-        $postHealth = Get-WinOptHealthSnapshot -Env $envInfo
+        $postHealth = Get-WinOptHealthSnapshot -Env $envInfo -UseCache:$DryRun
         $healthDelta = Compare-WinOptHealth -Pre $preHealth -Post $postHealth -RestoreResult $rpRes -IsDryRun:$DryRun
         $advisories = Get-WinOptAdvisories -Env $envInfo
+        $postProcs = ([System.Diagnostics.Process]::GetProcesses()).Count
+        $postOsMem = Get-CimInstance Win32_OperatingSystem
+        $postRamGb = [math]::Round((($postOsMem.TotalVisibleMemorySize - $postOsMem.FreePhysicalMemory) / 1MB), 2)
+        $deltaObj = [PSCustomObject]@{ PreProcs = $preProcs; PostProcs = $postProcs; PreRamGb = $preRamGb; PostRamGb = $postRamGb }
         $sw.Stop()
         Write-UiPhaseDone -Label '6-point health verification & advisories' -ElapsedMs $sw.ElapsedMilliseconds
 
@@ -4432,8 +4525,8 @@ function Invoke-WinOptMain {
             [System.IO.File]::WriteAllText($script:WinOptLatestRpt, $receipt, [System.Text.UTF8Encoding]::new($false))
         }
 
-        Show-WinOptExecutiveSummary -Env $envInfo -Results $results.ToArray() -HealthChecks $healthDelta -Advisories $advisories -TotalMs $totalSw.ElapsedMilliseconds -IsDryRun:$DryRun
-        Invoke-WinOptInteractiveFooter -ReceiptText $receipt -IsDryRun:$DryRun
+        Show-WinOptExecutiveSummary -Env $envInfo -Results $results.ToArray() -HealthChecks $healthDelta -Advisories $advisories -TotalMs $totalSw.ElapsedMilliseconds -Delta $deltaObj -IsDryRun:$DryRun
+        Invoke-WinOptInteractiveFooter -ReceiptText $receipt -Advisories $advisories -IsDryRun:$DryRun
         return 0
     } catch {
         Restore-WinOptCursor

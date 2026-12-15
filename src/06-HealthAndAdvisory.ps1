@@ -1,25 +1,26 @@
 # 6-Point Post-Flight Health Check & 13 Read-Only BIOS/Hardware/Network/App Advisories
 
 function Get-WinOptHealthSnapshot {
-    param([object]$Env)
-    $netUp = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' }).Count
+    param([object]$Env, [switch]$UseCache)
+    $hasCache = ($UseCache -and $Env -and $Env.PSObject.Properties['Cache'] -and $Env.Cache)
+    $netUp = if ($hasCache) { $Env.Cache.UpNics.Count } else { @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' }).Count }
     $dnsOk = $false
     if ($netUp -gt 0) {
         try { $dnsOk = ($null -ne (Resolve-DnsName -Name 'one.one.one.one' -Type A -QuickTimeout -ErrorAction Stop)) } catch {}
     }
-    $wd = Get-Service -Name 'WinDefend' -ErrorAction SilentlyContinue
+    $wd = if ($hasCache) { $Env.Cache.Services['WinDefend'] } else { Get-Service -Name 'WinDefend' -ErrorAction SilentlyContinue }
     $uac = Get-WinOptRegSnapshot -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name 'EnableLUA'
     $wuServices = @('wuauserv','UsoSvc','BITS','DoSvc','WaaSMedicSvc')
     $wuDisabled = @()
     foreach ($s in $wuServices) {
-        $svc = Get-Service -Name $s -ErrorAction SilentlyContinue
+        $svc = if ($hasCache) { $Env.Cache.Services[$s] } else { Get-Service -Name $s -ErrorAction SilentlyContinue }
         if ($svc -and $svc.StartType -eq 'Disabled') { $wuDisabled += $s }
     }
     $pnpErrors = @(Get-CimInstance Win32_PnPEntity -Filter "ConfigManagerErrorCode != 0" -ErrorAction SilentlyContinue |
         Where-Object { $_.PNPClass -in @('Display','MEDIA','AudioEndpoint','Net') } |
         ForEach-Object { "$($_.PNPClass):$($_.Name)($($_.ConfigManagerErrorCode))" })
-    $storePresent = ($null -ne (Get-AppxPackage -Name 'Microsoft.WindowsStore' -ErrorAction SilentlyContinue))
-    $gameBarPresent = ($null -ne (Get-AppxPackage -Name 'Microsoft.XboxGamingOverlay' -ErrorAction SilentlyContinue))
+    $storePresent = if ($hasCache) { (@($Env.Cache.UserAppx | Where-Object { $_.Name -eq 'Microsoft.WindowsStore' }).Count -gt 0) } else { ($null -ne (Get-AppxPackage -Name 'Microsoft.WindowsStore' -ErrorAction SilentlyContinue)) }
+    $gameBarPresent = if ($hasCache) { (@($Env.Cache.UserAppx | Where-Object { $_.Name -eq 'Microsoft.XboxGamingOverlay' }).Count -gt 0) } else { ($null -ne (Get-AppxPackage -Name 'Microsoft.XboxGamingOverlay' -ErrorAction SilentlyContinue)) }
 
     return [PSCustomObject]@{
         NetUpCount     = $netUp
@@ -155,7 +156,7 @@ function Get-WinOptAdvisories {
 
     # ADV-09: Network Link Bottleneck
     try {
-        $upNics = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' })
+        $upNics = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) { $Env.Cache.UpNics } else { @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' }) }
         foreach ($n in $upNics) {
             if ($n.PhysicalMediaType -notmatch '802\.11|Wireless' -and $n.LinkSpeed -match '^(\d+)\s*Mbps' -and [int]$Matches[1] -le 100) {
                 $adv.Add([PSCustomObject]@{ Id = 'ADV-09'; Severity = 'WARN'; Message = "Ethernet '$($n.Name)' linked at $($n.LinkSpeed). Check cable (Cat5e/Cat6) or router port." })
@@ -223,14 +224,17 @@ function Get-WinOptAdvisories {
 
     # ADV-17: Write-Cache Buffer Flushing Disabled Warning (Data-Loss Hazard)
     try {
-        foreach ($d in (Get-PhysicalDisk -ErrorAction SilentlyContinue | Where-Object { $_.BusType -in @('NVMe','SATA') })) {
-            $pnp = Get-PnpDevice -Class DiskDrive -Status OK -ErrorAction SilentlyContinue | Where-Object { $_.FriendlyName -eq $d.FriendlyName } | Select-Object -First 1
-            if (-not $pnp) { continue }
+        $pnpDisks = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) {
+            @($Env.Cache.PnpOk | Where-Object { $_.Class -eq 'DiskDrive' -and $_.InstanceId -match '^(SCSI|NVME|IDE)\\' })
+        } else {
+            @(Get-PnpDevice -Class DiskDrive -Status OK -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match '^(SCSI|NVME|IDE)\\' })
+        }
+        foreach ($pnp in $pnpDisks) {
             $dp = "HKLM:\SYSTEM\CurrentControlSet\Enum\$($pnp.InstanceId)\Device Parameters\Disk"
             if (Test-Path $dp) {
                 $cp = Get-WinOptRegSnapshot -Path $dp -Name 'CacheIsPowerProtected'
                 if ($cp.Existed -and [int]$cp.Value -eq 1) {
-                    $adv.Add([PSCustomObject]@{ Id = 'ADV-17'; Severity = 'WARN'; Message = "Disk '$($d.FriendlyName)' has write-cache buffer flushing disabled (data-loss risk on power cut)." })
+                    $adv.Add([PSCustomObject]@{ Id = 'ADV-17'; Severity = 'WARN'; Message = "Disk '$($pnp.FriendlyName)' has write-cache buffer flushing disabled (data-loss risk on power cut)." })
                 }
             }
         }

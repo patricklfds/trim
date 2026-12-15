@@ -133,13 +133,16 @@ function New-WinOptAppxTweak {
             if (-not (Test-WinOptAppxAllowedToRemove -PackageName $pat)) {
                 return @{ AlreadyOptimal = $false; SkipStatus = 'SKIPPED_GUARD'; SkipReason = 'Blocked by hard AppX allowlist'; Before = $null }
             }
-            $userPkgs = @()
-            if ($Env.InteractiveSid -and $Env.InteractiveSid -ne $Env.CurrentSid) {
-                $userPkgs = @(Get-AppxPackage -Name $pat -User $Env.InteractiveSid -ErrorAction SilentlyContinue)
+            $userPkgs = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) {
+                @($Env.Cache.UserAppx | Where-Object { $_.Name -like $pat })
+            } elseif ($Env.InteractiveSid -and $Env.InteractiveSid -ne $Env.CurrentSid) {
+                @(Get-AppxPackage -Name $pat -User $Env.InteractiveSid -ErrorAction SilentlyContinue)
             } else {
-                $userPkgs = @(Get-AppxPackage -Name $pat -ErrorAction SilentlyContinue)
+                @(Get-AppxPackage -Name $pat -ErrorAction SilentlyContinue)
             }
-            $provPkgs = if (Test-WinOptIsAdmin) {
+            $provPkgs = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) {
+                @($Env.Cache.ProvAppx | Where-Object { $_.DisplayName -like $pat })
+            } elseif (Test-WinOptIsAdmin) {
                 @(Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like $pat })
             } else { @() }
             $userPkgs = @($userPkgs | Where-Object { $null -ne $_ })
@@ -306,9 +309,13 @@ function Get-WinOptTier1Tweaks {
         Predicate = { param($Env) if ($Env.HasNvidia) { @{ Eligible = $true; Reason = 'OK' } } else { @{ Eligible = $false; Reason = 'No NVIDIA GPU detected' } } }
         Detect = {
             param($Env)
-            $tasks = @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -like 'NvTmRep*' -or $_.TaskName -like 'NvTmMon*' })
+            $tasks = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) {
+                @($Env.Cache.Tasks.Values | Where-Object { $_.TaskName -like 'NvTmRep*' -or $_.TaskName -like 'NvTmMon*' })
+            } else {
+                @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -like 'NvTmRep*' -or $_.TaskName -like 'NvTmMon*' })
+            }
             $enabledTasks = @($tasks | Where-Object { $_.State -ne 'Disabled' } | ForEach-Object { @{ Path = $_.TaskPath; Name = $_.TaskName } })
-            $svc = Get-Service -Name 'NvTelemetryContainer' -ErrorAction SilentlyContinue
+            $svc = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) { $Env.Cache.Services['NvTelemetryContainer'] } else { Get-Service -Name 'NvTelemetryContainer' -ErrorAction SilentlyContinue }
             $svcChange = ($null -ne $svc -and $svc.StartType -ne 'Disabled')
             $need = ($enabledTasks.Count -gt 0 -or $svcChange)
             return @{
@@ -470,7 +477,11 @@ function Get-WinOptTier1Tweaks {
             param($Env)
             $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
             $snaps = @()
-            $pnpDisks = @(Get-PnpDevice -Class DiskDrive -Status OK -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match '^(SCSI|NVME|IDE)\\' })
+            $pnpDisks = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) {
+                @($Env.Cache.PnpOk | Where-Object { $_.Class -eq 'DiskDrive' -and $_.InstanceId -match '^(SCSI|NVME|IDE)\\' })
+            } else {
+                @(Get-PnpDevice -Class DiskDrive -Status OK -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match '^(SCSI|NVME|IDE)\\' })
+            }
             foreach ($pnp in $pnpDisks) {
                 if (-not $seen.Add($pnp.InstanceId)) { continue }
                 $dp = "HKLM:\SYSTEM\CurrentControlSet\Enum\$($pnp.InstanceId)\Device Parameters\Disk"
@@ -483,7 +494,11 @@ function Get-WinOptTier1Tweaks {
         }
         Apply  = { param($Env, $Before) foreach ($s in $Before) { Set-WinOptRegValue -Path $s.Path -Name 'UserWriteCacheSetting' -Type 'DWord' -Value 1 } }
         Verify = {
-            $pnpDisks = @(Get-PnpDevice -Class DiskDrive -Status OK -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match '^(SCSI|NVME|IDE)\\' })
+            $pnpDisks = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) {
+                @($Env.Cache.PnpOk | Where-Object { $_.Class -eq 'DiskDrive' -and $_.InstanceId -match '^(SCSI|NVME|IDE)\\' })
+            } else {
+                @(Get-PnpDevice -Class DiskDrive -Status OK -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match '^(SCSI|NVME|IDE)\\' })
+            }
             foreach ($pnp in $pnpDisks) {
                 $dp = "HKLM:\SYSTEM\CurrentControlSet\Enum\$($pnp.InstanceId)\Device Parameters\Disk"
                 if (Test-Path $dp) {
@@ -537,8 +552,8 @@ function Get-WinOptTier1Tweaks {
         Predicate = { param($Env) if ($Env.SysDiskIsSsd) { @{ Eligible = $true; Reason = 'OK' } } else { @{ Eligible = $false; Reason = 'SSD/NVMe only' } } }
         Detect = {
             param($Env)
-            $svc = Get-Service -Name 'defragsvc' -ErrorAction SilentlyContinue
-            $task = Get-ScheduledTask -TaskPath '\Microsoft\Windows\Defrag\' -TaskName 'ScheduledDefrag' -ErrorAction SilentlyContinue
+            $svc = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) { $Env.Cache.Services['defragsvc'] } else { Get-Service -Name 'defragsvc' -ErrorAction SilentlyContinue }
+            $task = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) { $Env.Cache.Tasks['\Microsoft\Windows\Defrag\ScheduledDefrag'] } else { Get-ScheduledTask -TaskPath '\Microsoft\Windows\Defrag\' -TaskName 'ScheduledDefrag' -ErrorAction SilentlyContinue }
             $svcBad = ($null -ne $svc -and $svc.StartType -eq 'Disabled')
             $taskBad = ($null -ne $task -and $task.State -eq 'Disabled')
             return @{
@@ -553,8 +568,8 @@ function Get-WinOptTier1Tweaks {
             if ($Before.TaskBad) { Enable-ScheduledTask -TaskPath '\Microsoft\Windows\Defrag\' -TaskName 'ScheduledDefrag' -ErrorAction Stop | Out-Null }
         }
         Verify = {
-            $svc = Get-Service -Name 'defragsvc' -ErrorAction SilentlyContinue
-            $task = Get-ScheduledTask -TaskPath '\Microsoft\Windows\Defrag\' -TaskName 'ScheduledDefrag' -ErrorAction SilentlyContinue
+            $svc = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) { $Env.Cache.Services['defragsvc'] } else { Get-Service -Name 'defragsvc' -ErrorAction SilentlyContinue }
+            $task = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) { $Env.Cache.Tasks['\Microsoft\Windows\Defrag\ScheduledDefrag'] } else { Get-ScheduledTask -TaskPath '\Microsoft\Windows\Defrag\' -TaskName 'ScheduledDefrag' -ErrorAction SilentlyContinue }
             return ((-not $svc -or $svc.StartType -ne 'Disabled') -and (-not $task -or $task.State -ne 'Disabled'))
         }
         Revert = {
@@ -657,7 +672,11 @@ function Get-WinOptTier1Tweaks {
         Predicate = { param($Env) if ($Env.IsRdpActive) { @{ Eligible = $false; Reason = 'Skipped during active RDP/SSH session' } } else { @{ Eligible = $true; Reason = 'OK' } } }
         Detect = {
             param($Env)
-            $wifi = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and ($_.PhysicalMediaType -match '802\.11|Wireless' -or $_.MediaType -match '802\.11') })
+            $wifi = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) {
+                @($Env.Cache.UpNics | Where-Object { $_.PhysicalMediaType -match '802\.11|Wireless' -or $_.MediaType -match '802\.11' })
+            } else {
+                @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and ($_.PhysicalMediaType -match '802\.11|Wireless' -or $_.MediaType -match '802\.11') })
+            }
             if ($wifi.Count -eq 0) { return @{ AlreadyOptimal = $true; Before = @(); Reason = 'No active Wi-Fi adapter' } }
             $toFix = @()
             foreach ($w in $wifi) {
@@ -680,7 +699,11 @@ function Get-WinOptTier1Tweaks {
             }
         }
         Verify = {
-            $wifi = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and ($_.PhysicalMediaType -match '802\.11|Wireless' -or $_.MediaType -match '802\.11') })
+            $wifi = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) {
+                @($Env.Cache.UpNics | Where-Object { $_.PhysicalMediaType -match '802\.11|Wireless' -or $_.MediaType -match '802\.11' })
+            } else {
+                @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and ($_.PhysicalMediaType -match '802\.11|Wireless' -or $_.MediaType -match '802\.11') })
+            }
             foreach ($w in $wifi) {
                 $rsc = Get-NetAdapterRsc -Name $w.Name -ErrorAction SilentlyContinue
                 if ($rsc -and $rsc.IPv4Enabled) { return $false }
@@ -706,7 +729,11 @@ function Get-WinOptTier1Tweaks {
         Predicate = { param($Env) if ($Env.IsRdpActive) { @{ Eligible = $false; Reason = 'Skipped during active RDP/SSH session' } } else { @{ Eligible = $true; Reason = 'OK' } } }
         Detect = {
             param($Env)
-            $eth = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and $_.PhysicalMediaType -notmatch '802\.11|Wireless' -and $_.MediaType -notmatch '802\.11' })
+            $eth = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) {
+                @($Env.Cache.UpNics | Where-Object { $_.PhysicalMediaType -notmatch '802\.11|Wireless' -and $_.MediaType -notmatch '802\.11' })
+            } else {
+                @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and $_.PhysicalMediaType -notmatch '802\.11|Wireless' -and $_.MediaType -notmatch '802\.11' })
+            }
             if ($eth.Count -eq 0) { return @{ AlreadyOptimal = $true; Before = @(); Reason = 'No active Ethernet adapter' } }
             $keywords = @('*EEE','EEE','AdvancedEEE','EEELinkAdvertisement','GreenEthernet','EnableGreenEthernet','PowerSavingMode','ULPMode','GigabitLite','GigaLite','AutoDisableGigabit','DMACoalescing')
             $changes = @()
@@ -732,7 +759,11 @@ function Get-WinOptTier1Tweaks {
             foreach ($a in $touched) { Restart-NetAdapter -Name $a -ErrorAction SilentlyContinue }
         }
         Verify = {
-            $eth = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and $_.PhysicalMediaType -notmatch '802\.11|Wireless' -and $_.MediaType -notmatch '802\.11' })
+            $eth = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) {
+                @($Env.Cache.UpNics | Where-Object { $_.PhysicalMediaType -notmatch '802\.11|Wireless' -and $_.MediaType -notmatch '802\.11' })
+            } else {
+                @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and $_.PhysicalMediaType -notmatch '802\.11|Wireless' -and $_.MediaType -notmatch '802\.11' })
+            }
             $keywords = @('*EEE','EEE','AdvancedEEE','EEELinkAdvertisement','GreenEthernet','EnableGreenEthernet','PowerSavingMode','ULPMode','GigabitLite','GigaLite','AutoDisableGigabit','DMACoalescing')
             foreach ($n in $eth) {
                 foreach ($p in (Get-NetAdapterAdvancedProperty -Name $n.Name -ErrorAction SilentlyContinue | Where-Object { $keywords -contains $_.RegistryKeyword })) {
@@ -964,7 +995,9 @@ function Get-WinOptTier1Tweaks {
             $base = Resolve-WinOptRegPath -Path 'HKCU*\Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications' -Env $Env
             $targets = @()
             if ($Env.IsWin11) { $targets += 'MicrosoftWindows.Client.WebExperience_cw5n1h2txyewy' }
-            $ga = if ($Env.InteractiveSid -and $Env.InteractiveSid -ne $Env.CurrentSid) {
+            $ga = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) {
+                $Env.Cache.UserAppx | Where-Object { $_.Name -eq 'Microsoft.Edge.GameAssist' } | Select-Object -First 1
+            } elseif ($Env.InteractiveSid -and $Env.InteractiveSid -ne $Env.CurrentSid) {
                 Get-AppxPackage -Name 'Microsoft.Edge.GameAssist' -User $Env.InteractiveSid -ErrorAction SilentlyContinue | Select-Object -First 1
             } else {
                 Get-AppxPackage -Name 'Microsoft.Edge.GameAssist' -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -1041,7 +1074,7 @@ function Get-WinOptTier1Tweaks {
             )
             $active = @()
             foreach ($p in $pairs) {
-                $t = Get-ScheduledTask -TaskPath $p.Path -TaskName $p.Name -ErrorAction SilentlyContinue
+                $t = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) { $Env.Cache.Tasks["$($p.Path)$($p.Name)"] } else { Get-ScheduledTask -TaskPath $p.Path -TaskName $p.Name -ErrorAction SilentlyContinue }
                 if ($t -and $t.State -ne 'Disabled') { $active += $p }
             }
             return @{ AlreadyOptimal = ($active.Count -eq 0); Before = $active; Reason = if ($active.Count -gt 0) { "Disable $($active.Count) core telemetry task(s)" } else { 'All core telemetry tasks disabled' } }
@@ -1085,7 +1118,7 @@ function Get-WinOptTier1Tweaks {
             }
             $active = @()
             foreach ($p in $pairs) {
-                $t = Get-ScheduledTask -TaskPath $p.Path -TaskName $p.Name -ErrorAction SilentlyContinue
+                $t = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) { $Env.Cache.Tasks["$($p.Path)$($p.Name)"] } else { Get-ScheduledTask -TaskPath $p.Path -TaskName $p.Name -ErrorAction SilentlyContinue }
                 if ($t -and $t.State -ne 'Disabled') { $active += $p }
             }
             return @{ AlreadyOptimal = ($active.Count -eq 0); Before = $active; Reason = if ($active.Count -gt 0) { "Disable $($active.Count) additional 24H2/25H2 task(s)" } else { 'Already disabled' } }
@@ -1143,7 +1176,7 @@ function Get-WinOptTier1Tweaks {
             if (-not $Env.IsEnterpriseManaged) { $names += 'dmwappushservice' }
             $toChange = @()
             foreach ($n in $names) {
-                $s = Get-Service -Name $n -ErrorAction SilentlyContinue
+                $s = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) { $Env.Cache.Services[$n] } else { Get-Service -Name $n -ErrorAction SilentlyContinue }
                 if ($s -and $s.StartType -ne 'Disabled') { $toChange += @{ Name = $n; StartType = [string]$s.StartType } }
             }
             return @{ AlreadyOptimal = ($toChange.Count -eq 0); Before = $toChange; Reason = if ($toChange.Count -gt 0) { "Disable $($toChange.Count) telemetry/bloat service(s)" } else { 'Already disabled' } }
@@ -1176,7 +1209,7 @@ function Get-WinOptTier1Tweaks {
             $names = @('TrkWks','WerSvc','lfsvc','wisvc')
             $toChange = @()
             foreach ($n in $names) {
-                $s = Get-Service -Name $n -ErrorAction SilentlyContinue
+                $s = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) { $Env.Cache.Services[$n] } else { Get-Service -Name $n -ErrorAction SilentlyContinue }
                 if ($s -and $s.StartType -eq 'Automatic') { $toChange += @{ Name = $n; StartType = [string]$s.StartType } }
             }
             return @{ AlreadyOptimal = ($toChange.Count -eq 0); Before = $toChange; Reason = if ($toChange.Count -gt 0) { "Set $($toChange.Count) service(s) to Manual" } else { 'Already Manual/Disabled' } }
@@ -1201,7 +1234,7 @@ function Get-WinOptTier1Tweaks {
             if (-not $Env.IsInsider -and -not $Env.IsEnterpriseManaged) { $names += 'InventorySvc' }
             $toChange = @()
             foreach ($n in $names) {
-                $s = Get-Service -Name $n -ErrorAction SilentlyContinue
+                $s = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) { $Env.Cache.Services[$n] } else { Get-Service -Name $n -ErrorAction SilentlyContinue }
                 if ($s -and $s.StartType -eq 'Automatic') { $toChange += @{ Name = $n; StartType = [string]$s.StartType } }
             }
             return @{ AlreadyOptimal = ($toChange.Count -eq 0); Before = $toChange; Reason = if ($toChange.Count -gt 0) { "Set $($toChange.Count) service(s) to Manual" } else { 'Already Manual/Disabled' } }

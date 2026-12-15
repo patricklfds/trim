@@ -6,7 +6,8 @@
 
 Zero external binaries · Plain-text auditable · Anti-cheat safe · 100% reversible
 
-[![Version](https://img.shields.io/badge/version-3.0.0-111827?style=flat-square)](https://github.com/patricklfds/trim)
+[![Version](https://img.shields.io/badge/version-3.1.0-111827?style=flat-square)](https://github.com/patricklfds/trim)
+[![CI](https://img.shields.io/github/actions/workflow/status/patricklfds/trim/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/patricklfds/trim/actions/workflows/ci.yml)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0ea5e9?style=flat-square)](#quick-start)
 [![PowerShell](https://img.shields.io/badge/PowerShell-5.1%2B-2563eb?style=flat-square)](#quick-start)
 [![Safety](https://img.shields.io/badge/anti--cheat-Vanguard%20%7C%20FACEIT%20%7C%20EAC-16a34a?style=flat-square)](#hard-safety-boundary)

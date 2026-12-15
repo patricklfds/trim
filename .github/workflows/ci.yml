@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Gate 1 — Build & Static / Safety / AMSI Lints
+        shell: powershell
+        run: .\build.ps1
+
+      - name: Verify committed dist/trim.ps1 is up to date
+        shell: powershell
+        run: |
+          $diff = git diff -- dist/trim.ps1
+          if ($diff) {
+            Write-Error "dist/trim.ps1 is out of date with src/. Run .\build.ps1 and commit."
+            exit 1
+          }
+
+      - name: Gate 2 & 3 — Unit, Sandbox Rollback & 7-Fixture Hardware Matrix Tests
+        shell: powershell
+        run: .\tests\Run-Tests.ps1
+
+      - name: Gate 4 — Live Dry-Run Smoke Test on Windows Runner
+        shell: powershell
+        run: .\dist\trim.ps1 -DryRun -Yes
