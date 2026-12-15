@@ -53,7 +53,8 @@ $protectedApps = @(
     'Microsoft.WindowsStore', 'Microsoft.StorePurchaseApp', 'Microsoft.DesktopAppInstaller',
     'Microsoft.SecHealthUI', 'Microsoft.XboxGamingOverlay', 'Microsoft.GamingServices',
     'Microsoft.BingSearch', 'Microsoft.ZuneMusic', 'Microsoft.StartExperiencesApp',
-    'Microsoft.WindowsBackup', 'Microsoft.HEVCVideoExtension', 'Microsoft.Edge'
+    'Microsoft.WindowsBackup', 'Microsoft.HEVCVideoExtension', 'Microsoft.Edge',
+    'Microsoft.GetHelp'
 )
 $allowViolations = @($protectedApps | Where-Object { Test-WinOptAppxAllowedToRemove -PackageName $_ })
 Assert-True 'Hard AppX allowlist blocks all protected packages' ($allowViolations.Count -eq 0) ($allowViolations -join ',')
@@ -152,9 +153,9 @@ function New-MockEnv {
         BuildNumber = 26100; IsWin11 = $true; IsServer = $false; IsHome = $false; IsEnterprise = $false
         IsInsider = $false; IsSMode = $false; IsEnterpriseManaged = $false; IsArm64 = $false; IsVm = $false
         IsBareMetalX64 = $true; IsLaptop = $false; IsS0ix = $false; IsDesktopNonS0ix = $true; AcOnline = $true
-        IsBalancedPlan = $true; PhysicalCores = 8; IsHybridCpu = $false; IsDualCcdX3d = $false
+        IsBalancedPlan = $true; PhysicalCores = 8; EfficiencyClassCount = 1; IsHybridCpu = $false; IsDualCcdX3d = $false
         IsSingleCcdNonHybridDesktop = $true; DiscreteGpus = @([PSCustomObject]@{ Name='RTX 4090'; PNPDeviceID='PCI\VEN_10DE' })
-        HasNvidia = $true; HasRtx4050 = $true; HasDiscreteAmd = $false; RamGb = 32; NvmeCount = 2
+        HasNvidia = $true; HasRtx4050 = $true; HasDiscreteAmd = $false; RamGb = 32; NvmeCount = 2; HasHdd = $false
         SysDiskIsHdd = $false; SysDiskIsSsd = $true; IsRdpActive = $false; BitLockerActive = $false
     }
     foreach ($k in $Overrides.Keys) { $d[$k] = $Overrides[$k] }
@@ -180,9 +181,10 @@ Assert-True 'F3 (S0ix Laptop Battery): CPU-02 skipped on DC battery' (-not (Test
 Assert-True 'F3 (S0ix Laptop): HW-01 (ASPM) skipped' (-not (Test-Predicate 'HW-01' $f3))
 Assert-True 'F3 (S0ix Laptop): HW-06 (PortCls Audio) skipped' (-not (Test-Predicate 'HW-06' $f3))
 Assert-True 'F3 (S0ix Laptop): HW-08 (NVMe Idle) skipped' (-not (Test-Predicate 'HW-08' $f3))
-Assert-True 'F3 (S0ix Laptop): HW-09 (Wake Timers) skipped' (-not (Test-Predicate 'HW-09' $f3))
+Assert-True 'F3 (S0ix Laptop): OPT-31 (Wake Timers) skipped' (-not (Test-Predicate 'OPT-31' $f3))
 Assert-True 'F3 (S0ix Laptop): OPT-07 (Hibernate Off) hard-blocked' (-not (Test-Predicate 'OPT-07' $f3))
-Assert-True 'F3 (Home): OPT-09 & OPT-10 skipped on Home' ((-not (Test-Predicate 'OPT-09' $f3)) -and (-not (Test-Predicate 'OPT-10' $f3)))
+Assert-True 'F3 (Home): OPT-10 skipped on Home' (-not (Test-Predicate 'OPT-10' $f3))
+Assert-True 'F3 (Laptop): HW-PRV-01 (FindMyDevice) hard-blocked on laptop' (-not (Test-Predicate 'HW-PRV-01' $f3))
 
 # Fixture 4: Single-CCD Desktop (7800X3D 8-core, 2x NVMe)
 $f4 = New-MockEnv @{ PhysicalCores = 8; IsDualCcdX3d = $false; IsSingleCcdNonHybridDesktop = $true; NvmeCount = 2 }
@@ -210,7 +212,10 @@ Assert-True 'v2.0: V2-CPU-04 (LatencyHint) skipped on AMD Dual-CCD X3D, eligible
 Assert-True 'v2.0: OPT-DC (Laptop AC/DC) eligible on Laptop, skipped on Desktop' ((Test-Predicate 'OPT-DC' $f3) -and (-not (Test-Predicate 'OPT-DC' $f1)))
 Assert-True 'v2.0: NET-05 (URO) skipped on Win10 22H2 and RDP' ((-not (Test-Predicate 'NET-05' $f5)) -and (-not (Test-Predicate 'NET-05' $f7)))
 Assert-True 'v2.0: MEM-04 (PageCombining) skipped on 8GB RAM and VMs' ((-not (Test-Predicate 'MEM-04' $f5)) -and (-not (Test-Predicate 'MEM-04' $f7)))
-Assert-True 'v2.0: Total catalog expanded (>=95 tweaks)' ($all.Count -ge 95) "Count=$($all.Count)"
+Assert-True 'v3.0: V3-CPU-01 (PERFEPP1) eligible on Hybrid Desktop, skipped on non-Hybrid/Laptop' ((Test-Predicate 'V3-CPU-01' $f2) -and (-not (Test-Predicate 'V3-CPU-01' $f1)) -and (-not (Test-Predicate 'V3-CPU-01' $f3)))
+Assert-True 'v3.0: HW-10 (Disk Idle) skipped when no HDD present' (-not (Test-Predicate 'HW-10' $f1))
+Assert-True 'v3.0: Pruned unsafe/dead tweaks absent (APP-05, SHL-03, DSP-01, SVC-05, OPT-09)' ((-not $byId.ContainsKey('APP-05')) -and (-not $byId.ContainsKey('SHL-03')) -and (-not $byId.ContainsKey('DSP-01')) -and (-not $byId.ContainsKey('SVC-05')) -and (-not $byId.ContainsKey('OPT-09')))
+Assert-True 'v3.0: Total catalog audited & non-empty (>=95 tweaks)' ($all.Count -ge 95) "Count=$($all.Count)"
 
 Write-Host ''
 Write-Host "=== QA SUMMARY: $passed PASSED, $failed FAILED ===" -ForegroundColor $(if ($failed -eq 0) { 'Green' } else { 'Red' })

@@ -101,7 +101,8 @@ function Get-WinOptEnvironment {
     $cpuName = if ($cpu) { [string]$cpu.Name } else { '' }
     $physCores = if ($cpu) { [int]$cpu.NumberOfCores } else { 0 }
     $effClasses = @([WinOptNative]::GetCoreEfficiencyClasses() | Sort-Object -Unique)
-    $isHybridCpu = ($effClasses.Count -gt 1) -or ($cpuName -match '8500G|8300G')
+    $effClassCount = $effClasses.Count
+    $isHybridCpu = ($effClassCount -gt 1) -or ($cpuName -match '8500G|8300G')
     $has3dVCacheSvc = ($null -ne (Get-Service -Name 'amd3dvcacheSvc' -ErrorAction SilentlyContinue))
     $isDualCcdX3d = $has3dVCacheSvc -or ($cpuName -match '(7900X3D|7950X3D|9900X3D|9950X3D|7945HX3D|9955HX3D)')
     $isAmdCpu = ($cpuName -match 'AMD|Ryzen|EPYC|Threadripper')
@@ -123,12 +124,13 @@ function Get-WinOptEnvironment {
             $discreteGpus += $g
             if ($name -match 'RTX\s*(40|50)\d{2}') { $hasRtx4050 = $true }
         } elseif ($pnp -match 'VEN_1002') {
-            # Exclude Ryzen 7000/9000 integrated Radeon(TM) Graphics
-            if ($name -notmatch 'Radeon\(TM\) Graphics$' -and $name -notmatch 'Radeon Graphics$') {
+            # Exclude integrated AMD Radeon APUs (780M/890M/680M/660M/610M/Vega/Radeon Graphics)
+            if ($name -notmatch 'Radeon(\(TM\))?\s*(Vega\s*\d+|(610|660|680|740|760|780|880|890)M|Graphics)$') {
                 $hasDiscreteAmd = $true
                 $discreteGpus += $g
             }
-        } elseif ($pnp -match 'VEN_8086' -and $name -match 'Arc') {
+        } elseif ($pnp -match 'VEN_8086' -and $name -match 'Arc\s*(A|B)\d{3}') {
+            # Discrete Intel Arc Alchemist/Battlemage only (exclude integrated Arc Graphics)
             $discreteGpus += $g
         }
     }
@@ -137,6 +139,7 @@ function Get-WinOptEnvironment {
     $ramGb = [math]::Round(($cs.TotalPhysicalMemory / 1GB), 1)
     $disks = @(Get-PhysicalDisk -ErrorAction SilentlyContinue)
     $nvmeDisks = @($disks | Where-Object { $_.BusType -eq 'NVMe' })
+    $hasHdd = (@($disks | Where-Object { $_.MediaType -eq 'HDD' }).Count -gt 0)
     $sysDriveLetter = ($env:SystemDrive.TrimEnd(':'))
     $sysDiskIsHdd = $false
     $sysDiskIsSsd = $true
@@ -195,6 +198,7 @@ function Get-WinOptEnvironment {
         UserHiveRoot                = $userHiveRoot
         CpuName                     = $cpuName
         PhysicalCores               = $physCores
+        EfficiencyClassCount        = $effClassCount
         IsHybridCpu                 = $isHybridCpu
         IsDualCcdX3d                = $isDualCcdX3d
         IsAmdCpu                    = $isAmdCpu
@@ -205,6 +209,7 @@ function Get-WinOptEnvironment {
         HasDiscreteAmd              = $hasDiscreteAmd
         RamGb                       = $ramGb
         NvmeCount                   = $nvmeDisks.Count
+        HasHdd                      = $hasHdd
         SysDiskIsHdd                = $sysDiskIsHdd
         SysDiskIsSsd                = $sysDiskIsSsd
         IsRdpActive                 = $isRdpActive

@@ -22,7 +22,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-$script:WinOptVersion     = '2.0.0'
+$script:WinOptVersion     = '3.0.0'
 $script:WinOptRootDir     = Join-Path $env:ProgramData 'trim'
 $script:WinOptSnapDir     = Join-Path $script:WinOptRootDir 'snapshots'
 $script:WinOptReportDir   = Join-Path $script:WinOptRootDir 'reports'
@@ -67,7 +67,8 @@ $script:AppxHardAllowlist = @(
     'Microsoft.WindowsNotepad*',
     'Microsoft.Paint*',
     'Microsoft.WindowsTerminal*',
-    'Microsoft.Edge*'
+    'Microsoft.Edge*',
+    'Microsoft.GetHelp*'
 )
 
 function Enter-WinOptMutex {

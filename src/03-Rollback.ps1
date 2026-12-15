@@ -240,7 +240,7 @@ function Invoke-WinOptTweak {
         }
         Write-WinOptWalEntry -Entry @{ Id = $id; State = 'VERIFIED' }
         return [PSCustomObject]@{ Id = $id; Name = $Tweak.Name; Category = $Tweak.Category; Tier = $Tweak.Tier; Status = 'APPLIED_VERIFIED'; Reason = 'Verified'; Before = $det.Before }
-    } catch [System.UnauthorizedAccessException] {
+    } catch [System.UnauthorizedAccessException], [System.Security.SecurityException] {
         Write-WinOptWalEntry -Entry @{ Id = $id; State = 'SKIPPED_PROTECTED_BY_OS'; Error = $_.Exception.Message }
         return [PSCustomObject]@{ Id = $id; Name = $Tweak.Name; Category = $Tweak.Category; Tier = $Tweak.Tier; Status = 'SKIPPED_PROTECTED_BY_OS'; Reason = 'Protected by OS/TrustedInstaller' }
     } catch {

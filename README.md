@@ -20,7 +20,7 @@ irm https://raw.githubusercontent.com/patricklfds/trim/main/dist/trim.ps1 | iex
    - **R** — Revert all changes back to your exact pre-`trim` baseline
    - **Q** — Cancel with zero changes
 
-## What `trim` v2.0 does
+## What `trim` v3.0 does
 
 - **CPU, Scheduler & Power:** Closes Windows 11 Best Performance Overlay gaps on `Balanced` (`PERFBOOSTPOL=100`, `PERFCHECK=15`, `LATENCYHINTUNPARK`, desktop `PERFEPP=0`), enables Game Mode, repairs disabled boost/idle states, disables Fast Startup (keeping Hibernate intact), WPBT, and Fault Tolerant Heap. Automatically protects Intel Hybrid P/E cores, AMD Dual-CCD X3D parking, and S0ix laptops.
 - **GPU, Display, Audio & Input:** Disables Game DVR background capture (X3D-safe), enables VRR and Windowed Game Optimizations (token-preserving), enables discrete GPU MSI mode, repairs AMD UMD Shader Cache, disables communications audio ducking, suppresses accessibility shortcut popups (skipping active accessibility users), and disables wallpaper JPEG compression.
