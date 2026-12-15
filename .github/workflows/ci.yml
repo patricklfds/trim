@@ -36,5 +36,8 @@ jobs:
           .\dist\trim.ps1 -Help
           if ($LASTEXITCODE -ne 0) { Write-Error "Expected exit 0 for -Help, got $LASTEXITCODE"; exit 1 }
           .\dist\trim.ps1 -DryRun -Yes
-          if ($LASTEXITCODE -ne 4) { Write-Error "Expected Windows Server safety abort (exit 4) on windows-latest runner, got $LASTEXITCODE"; exit 1 }
+          $abortCode = $LASTEXITCODE
+          if ($abortCode -ne 4) { Write-Error "Expected Windows Server safety abort (exit 4) on windows-latest runner, got $abortCode"; exit 1 }
           Write-Host "[GATE 4] PASS: -Help returned 0 and Windows Server safety gate cleanly aborted with exit 4." -ForegroundColor Green
+          $global:LASTEXITCODE = 0
+          exit 0
