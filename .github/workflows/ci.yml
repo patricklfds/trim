@@ -30,6 +30,11 @@ jobs:
         shell: powershell
         run: .\tests\Run-Tests.ps1
 
-      - name: Gate 4 — Live Dry-Run Smoke Test on Windows Runner
+      - name: Gate 4 — Live CLI & Windows Server Safety-Abort Verification
         shell: powershell
-        run: .\dist\trim.ps1 -DryRun -Yes
+        run: |
+          .\dist\trim.ps1 -Help
+          if ($LASTEXITCODE -ne 0) { Write-Error "Expected exit 0 for -Help, got $LASTEXITCODE"; exit 1 }
+          .\dist\trim.ps1 -DryRun -Yes
+          if ($LASTEXITCODE -ne 4) { Write-Error "Expected Windows Server safety abort (exit 4) on windows-latest runner, got $LASTEXITCODE"; exit 1 }
+          Write-Host "[GATE 4] PASS: -Help returned 0 and Windows Server safety gate cleanly aborted with exit 4." -ForegroundColor Green
