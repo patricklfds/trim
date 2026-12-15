@@ -3558,7 +3558,7 @@ function Show-WinOptExecutiveSummary {
     Write-UiLine ''
     Write-UiRule
     $secStr = "{0:N1}s" -f ($TotalMs / 1000.0)
-    Write-UiLine ("  ${m}completed in $w$secStr$rst   ${dim}$dot$rst   ${m}undo anytime:$rst ${t}trim.cmd --revert$rst")
+    Write-UiLine ("  ${m}completed in $w$secStr$rst   ${dim}$dot$rst   ${m}undo anytime:$rst ${t}re-run trim and press [R]$rst")
     if (-not $IsDryRun) {
         Write-UiLine ("  ${m}receipt:$rst ${t}$($script:WinOptLatestRpt)$rst")
     }
@@ -3623,7 +3623,7 @@ function Format-WinOptReceipt {
     }
 
     [void]$sb.AppendLine('Excluded by design: Defender/WU/VBS/HVCI/Store/GameBar removal, bcdedit, HPET/C-state hacks, bbr2, Pagefile off, MouseDataQueueSize.')
-    [void]$sb.AppendLine('Revert command: trim.cmd --revert')
+    [void]$sb.AppendLine('Revert: Re-run trim in Admin PowerShell and press [R] (or pass -Revert)')
     return $sb.ToString()
 }
 
@@ -3786,7 +3786,9 @@ function Invoke-WinOptMain {
     try {
         if ($Help) {
             Show-WinOptHeader -ModeLabel 'HELP'
-            Write-UiLine '  Usage: trim.cmd [--dry-run] [--check] [--repair] [--bench] [--laptop-dc] [--gui] [--revert] [--opt-in ID1,ID2] [--yes]'
+            Write-UiLine '  Run in Administrator PowerShell:'
+            Write-UiLine '    irm https://raw.githubusercontent.com/patricklfds/trim/main/dist/trim.ps1 | iex'
+            Write-UiLine '  Flags (via scriptblock): -DryRun -Check -Repair -Bench -LaptopDc -Gui -Revert -OptIn ID1,ID2 -Yes'
             Write-UiLine ''
             return 0
         }
@@ -3795,24 +3797,11 @@ function Invoke-WinOptMain {
         Show-WinOptHeader -ModeLabel $modeLabel
 
         if (-not $DryRun -and -not $Check -and -not $Bench -and -not (Test-WinOptIsAdmin)) {
-            if ($Yes) {
-                Write-UiLine ("  $(Get-UiStyle 'Red')Administrator privileges required. Run as Administrator or use --dry-run / --check / --bench.$(Get-UiStyle 'Reset')")
-                return 2
-            }
-            Write-UiLine ("  $(Get-UiStyle 'Accent')Requesting Administrator privileges (UAC)...$(Get-UiStyle 'Reset')")
-            try {
-                $argList = if ($PSCommandPath) {
-                    @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"")
-                } else {
-                    @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', "irm 'https://raw.githubusercontent.com/patricklfds/trim/main/dist/trim.ps1' | iex")
-                }
-                Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList $argList -Verb RunAs
-                return 0
-            } catch {
-                Write-UiLine ("  $(Get-UiStyle 'Red')Auto-elevation was blocked ($($_.Exception.Message)).$(Get-UiStyle 'Reset')")
-                Write-UiLine ("  $(Get-UiStyle 'Muted')Open Terminal / PowerShell as Administrator and run the command again.$(Get-UiStyle 'Reset')")
-                return 2
-            }
+            Write-UiLine ("  $(Get-UiStyle 'Red')Administrator privileges required.$(Get-UiStyle 'Reset')")
+            Write-UiLine ("  $(Get-UiStyle 'Muted')Right-click Start -> Terminal (Admin) or PowerShell (Admin), then run:$(Get-UiStyle 'Reset')")
+            Write-UiLine ("  $(Get-UiStyle 'Text')irm https://raw.githubusercontent.com/patricklfds/trim/main/dist/trim.ps1 | iex$(Get-UiStyle 'Reset')")
+            Write-UiLine ''
+            return 2
         }
 
         if (-not (Enter-WinOptMutex)) {
@@ -4007,7 +3996,7 @@ function Invoke-WinOptMain {
 # Entrypoint guard so tests can dot-source and irm|iex never kills the caller's PowerShell window
 if (-not $env:WINOPT_TEST_MODE) {
     $exitCode = Invoke-WinOptMain
-    if ($env:TRIM_SELF -or $PSCommandPath) {
+    if ($PSCommandPath) {
         exit $exitCode
     }
 }

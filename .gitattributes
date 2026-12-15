@@ -1,5 +1,2 @@
-# Force exact CRLF bytes in Git index for dist/trim.cmd so GitHub raw downloads work in cmd.exe
-*.cmd text eol=crlf
 *.ps1 text eol=crlf
-dist/trim.cmd -text
 dist/trim.ps1 -text
