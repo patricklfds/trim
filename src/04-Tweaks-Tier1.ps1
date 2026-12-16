@@ -1836,11 +1836,10 @@ function Get-WinOptTier1Tweaks {
         @{ Path = 'HKCU*\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\userDataTasks'; Name = 'Value'; Type = 'String'; Value = 'Deny' }
     )))
 
-    # --- v4.0 Efficiency (EFF-01, EFF-03) ---
-    $tweaks.Add((New-WinOptRegTweak -Id 'EFF-01' -Name 'Edge Recommended Sleeping Tabs & Battery Saver Policies' -Category 'Edge Policies' -Entries @(
+    # --- v4.0 Efficiency (EFF-01, EFF-03 — strictly zero-tradeoff) ---
+    $tweaks.Add((New-WinOptRegTweak -Id 'EFF-01' -Name 'Edge Recommended Idle Sleeping Tabs (15m, Zero Active Tradeoff)' -Category 'Edge Policies' -Entries @(
         @{ Path = $edgeRec; Name = 'SleepingTabsEnabled'; Type = 'DWord'; Value = 1 },
-        @{ Path = $edgeRec; Name = 'SleepingTabsTimeout'; Type = 'DWord'; Value = 900 },
-        @{ Path = $edgeRec; Name = 'BatterySaverModeAvailability'; Type = 'DWord'; Value = 1 }
+        @{ Path = $edgeRec; Name = 'SleepingTabsTimeout'; Type = 'DWord'; Value = 900 }
     )))
 
     $tweaks.Add(@{

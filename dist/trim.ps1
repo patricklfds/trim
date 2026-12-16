@@ -3091,11 +3091,10 @@ function Get-WinOptTier1Tweaks {
         @{ Path = 'HKCU*\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\userDataTasks'; Name = 'Value'; Type = 'String'; Value = 'Deny' }
     )))
 
-    # --- v4.0 Efficiency (EFF-01, EFF-03) ---
-    $tweaks.Add((New-WinOptRegTweak -Id 'EFF-01' -Name 'Edge Recommended Sleeping Tabs & Battery Saver Policies' -Category 'Edge Policies' -Entries @(
+    # --- v4.0 Efficiency (EFF-01, EFF-03 — strictly zero-tradeoff) ---
+    $tweaks.Add((New-WinOptRegTweak -Id 'EFF-01' -Name 'Edge Recommended Idle Sleeping Tabs (15m, Zero Active Tradeoff)' -Category 'Edge Policies' -Entries @(
         @{ Path = $edgeRec; Name = 'SleepingTabsEnabled'; Type = 'DWord'; Value = 1 },
-        @{ Path = $edgeRec; Name = 'SleepingTabsTimeout'; Type = 'DWord'; Value = 900 },
-        @{ Path = $edgeRec; Name = 'BatterySaverModeAvailability'; Type = 'DWord'; Value = 1 }
+        @{ Path = $edgeRec; Name = 'SleepingTabsTimeout'; Type = 'DWord'; Value = 900 }
     )))
 
     $tweaks.Add(@{
@@ -4231,7 +4230,7 @@ function Get-WinOptTier2Tweaks {
         -Predicate { param($Env) if ($Env.IsLaptop -and $Env.IsBareMetalX64 -and $Env.IsS0ix -and -not $Env.IsEnterpriseManaged) { @{ Eligible = $true; Reason = 'OK' } } else { @{ Eligible = $false; Reason = 'Non-MDM S0ix laptops only' } } }))
 
     $tweaks.Add(@{
-        Id = 'EFF-DC-02'; Name = 'DC Battery Processor Boost = Efficient Aggressive (0% AC Impact)'; Category = 'Efficiency & Battery'; Tier = 'Tier2A'; Kind = 'PowerCfg'; Criticality = 'Standard'
+        Id = 'EFF-DC-02'; Name = 'DC Battery Processor Boost = Efficient Aggressive (0% AC Impact)'; Category = 'Opt-In'; Tier = 'Tier2B'; Kind = 'PowerCfg'; Criticality = 'Standard'
         Predicate = $laptopBareMetal
         Detect = {
             param($Env)
@@ -4262,7 +4261,7 @@ function Get-WinOptTier2Tweaks {
     })
 
     $tweaks.Add(@{
-        Id = 'EFF-DC-03'; Name = 'Topology-Aware DC Battery Energy Performance Preference (EPP=70)'; Category = 'Efficiency & Battery'; Tier = 'Tier2A'; Kind = 'PowerCfg'; Criticality = 'Standard'
+        Id = 'EFF-DC-03'; Name = 'Topology-Aware DC Battery Energy Performance Preference (EPP=70)'; Category = 'Opt-In'; Tier = 'Tier2B'; Kind = 'PowerCfg'; Criticality = 'Standard'
         Predicate = $laptopBareMetal
         Detect = {
             param($Env)
@@ -4324,7 +4323,7 @@ function Get-WinOptTier2Tweaks {
         -TargetValue 2 -ApplyAc $false -ApplyDc $true -Predicate $laptopBareMetal))
 
     $tweaks.Add(@{
-        Id = 'EFF-DC-05'; Name = 'DC Battery Wi-Fi Power Saving = Medium (0% AC Impact)'; Category = 'Efficiency & Battery'; Tier = 'Tier2A'; Kind = 'PowerCfg'; Criticality = 'Standard'
+        Id = 'EFF-DC-05'; Name = 'DC Battery Wi-Fi Power Saving = Medium (0% AC Impact)'; Category = 'Opt-In'; Tier = 'Tier2B'; Kind = 'PowerCfg'; Criticality = 'Standard'
         Predicate = $laptopBareMetal
         Detect = {
             param($Env)
@@ -4354,7 +4353,7 @@ function Get-WinOptTier2Tweaks {
     })
 
     $tweaks.Add(@{
-        Id = 'EFF-DC-07'; Name = 'DC Battery Energy Saver Auto-Threshold = 30%'; Category = 'Efficiency & Battery'; Tier = 'Tier2A'; Kind = 'PowerCfg'; Criticality = 'Standard'
+        Id = 'EFF-DC-07'; Name = 'DC Battery Energy Saver Auto-Threshold = 30%'; Category = 'Opt-In'; Tier = 'Tier2B'; Kind = 'PowerCfg'; Criticality = 'Standard'
         Predicate = $laptopBareMetal
         Detect = {
             param($Env)
@@ -4388,7 +4387,7 @@ function Get-WinOptTier2Tweaks {
         -TargetValue 1 -ApplyAc $false -ApplyDc $true -Predicate $laptopBareMetal))
 
     $tweaks.Add(@{
-        Id = 'EFF-DC-09'; Name = 'Win11 DC Battery Power Mode Overlay = Best Power Efficiency'; Category = 'Efficiency & Battery'; Tier = 'Tier2A'; Kind = 'Custom'; Criticality = 'Standard'
+        Id = 'EFF-DC-09'; Name = 'Win11 DC Battery Power Mode Overlay = Best Power Efficiency'; Category = 'Opt-In'; Tier = 'Tier2B'; Kind = 'Custom'; Criticality = 'Standard'
         Predicate = {
             param($Env)
             if (-not $Env.IsWin11 -or -not $Env.IsLaptop -or -not $Env.IsBalancedPlan) { return @{ Eligible = $false; Reason = 'Win11 Balanced laptops only' } }
@@ -6293,7 +6292,7 @@ function Invoke-WinOptMain {
             }
         }
         if ($LaptopDc) {
-            foreach ($dcId in @('OPT-EFF-01','OPT-EFF-02','OPT-EFF-04')) { [void]$optSet.Add($dcId) }
+            foreach ($dcId in @('EFF-DC-02','EFF-DC-03','EFF-DC-05','EFF-DC-07','EFF-DC-09','OPT-EFF-01','OPT-EFF-02','OPT-EFF-04')) { [void]$optSet.Add($dcId) }
         }
         $runTweaks = @($allTweaks | Where-Object {
             ($_.Tier -eq 'Tier1') -or ($_.Tier -eq 'Tier2A') -or ($AllOptIn) -or ($optSet.Contains($_.Id))

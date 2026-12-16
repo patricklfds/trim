@@ -641,7 +641,7 @@ function Invoke-WinOptMain {
             }
         }
         if ($LaptopDc) {
-            foreach ($dcId in @('OPT-EFF-01','OPT-EFF-02','OPT-EFF-04')) { [void]$optSet.Add($dcId) }
+            foreach ($dcId in @('EFF-DC-02','EFF-DC-03','EFF-DC-05','EFF-DC-07','EFF-DC-09','OPT-EFF-01','OPT-EFF-02','OPT-EFF-04')) { [void]$optSet.Add($dcId) }
         }
         $runTweaks = @($allTweaks | Where-Object {
             ($_.Tier -eq 'Tier1') -or ($_.Tier -eq 'Tier2A') -or ($AllOptIn) -or ($optSet.Contains($_.Id))

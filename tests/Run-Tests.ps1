@@ -221,6 +221,7 @@ Assert-True 'v2.0: MEM-04 (PageCombining) skipped on 8GB RAM and VMs' ((-not (Te
 Assert-True 'v3.0: V3-CPU-01 (PERFEPP1) eligible on Hybrid Desktop, skipped on non-Hybrid/Laptop' ((Test-Predicate 'V3-CPU-01' $f2) -and (-not (Test-Predicate 'V3-CPU-01' $f1)) -and (-not (Test-Predicate 'V3-CPU-01' $f3)))
 Assert-True 'v3.0: HW-10 (Disk Idle) skipped when no HDD present' (-not (Test-Predicate 'HW-10' $f1))
 Assert-True 'v3.0: Pruned unsafe/dead tweaks absent (APP-05, SHL-03, DSP-01, SVC-05, OPT-09)' ((-not $byId.ContainsKey('APP-05')) -and (-not $byId.ContainsKey('SHL-03')) -and (-not $byId.ContainsKey('DSP-01')) -and (-not $byId.ContainsKey('SVC-05')) -and (-not $byId.ContainsKey('OPT-09')))
+Assert-True 'v4.0: Zero-tradeoff invariant (DC CPU/Wi-Fi throttling tweaks are Tier2B opt-in, not auto)' (($byId['EFF-DC-02'].Tier -eq 'Tier2B') -and ($byId['EFF-DC-03'].Tier -eq 'Tier2B') -and ($byId['EFF-DC-05'].Tier -eq 'Tier2B') -and ($byId['EFF-DC-07'].Tier -eq 'Tier2B') -and ($byId['EFF-DC-09'].Tier -eq 'Tier2B'))
 Assert-True 'v4.0: Total catalog audited & expanded (>=170 tweaks)' ($all.Count -ge 170) "Count=$($all.Count)"
 
 Write-Host ''
