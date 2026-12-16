@@ -211,7 +211,7 @@ function Show-WinOptExecutiveSummary {
 
     # Compact category breakdown
     Write-UiLine ("  $m$b" + 'CATEGORIES' + $rst)
-    $catOrder = @('CPU & Power','Stability','GPU & Display','Input & Audio','Memory & Storage','Maintenance','Network','Shell & UX','Privacy & AI','Edge Policies','Debloat (AppX)','Tasks & Services','Hardware Auto','Opt-In')
+    $catOrder = @('CPU & Power','Stability','GPU & Display','Input & Audio','Memory & Storage','Maintenance','Network','Shell & UX','Privacy & AI','Security Hygiene','Efficiency & Battery','Edge Policies','Debloat (AppX)','Tasks & Services','Hardware Auto','Opt-In')
     $chk = if ($script:UiVtEnabled) { [char]0x2713 } else { '+' }
     $dot = if ($script:UiVtEnabled) { [char]0x00B7 } else { '/' }
     foreach ($cat in $catOrder) {
@@ -640,7 +640,9 @@ function Invoke-WinOptMain {
                 if (-not [string]::IsNullOrWhiteSpace($tok)) { [void]$optSet.Add($tok.Trim()) }
             }
         }
-        if ($LaptopDc) { [void]$optSet.Add('OPT-DC') }
+        if ($LaptopDc) {
+            foreach ($dcId in @('OPT-EFF-01','OPT-EFF-02','OPT-EFF-04')) { [void]$optSet.Add($dcId) }
+        }
         $runTweaks = @($allTweaks | Where-Object {
             ($_.Tier -eq 'Tier1') -or ($_.Tier -eq 'Tier2A') -or ($AllOptIn) -or ($optSet.Contains($_.Id))
         })

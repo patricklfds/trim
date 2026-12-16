@@ -283,10 +283,32 @@ function Invoke-WinOptRevertAll {
 
     $results = @()
     foreach ($id in $appliedIds) {
-        if (-not $tweakById.ContainsKey($id)) { continue }
-        $t = $tweakById[$id]
         $beforeProp = $base.PSObject.Properties[$id]
         if ($null -eq $beforeProp) { continue }
+        if (-not $tweakById.ContainsKey($id)) {
+            # Legacy v3.1.0 OPT-DC revert shim (retired in v4.0.0 in favor of EFF-DC-* + OPT-EFF-01/02/04)
+            if ($id -eq 'OPT-DC' -and $null -ne $beforeProp.Value) {
+                try {
+                    $b = $beforeProp.Value
+                    $p = [string]$b.Plan
+                    if ($p) {
+                        if ($b.PSObject.Properties['AcEpp'] -and [int]$b.AcEpp -ge 0)   { & powercfg.exe /setacvalueindex $p '54533251-82be-4824-96c1-47b60b740d00' '36687f9e-e3a5-4dbf-b1dc-15eb381c6863' ([uint32]$b.AcEpp) | Out-Null }
+                        if ($b.PSObject.Properties['DcEpp'] -and [int]$b.DcEpp -ge 0)   { & powercfg.exe /setdcvalueindex $p '54533251-82be-4824-96c1-47b60b740d00' '36687f9e-e3a5-4dbf-b1dc-15eb381c6863' ([uint32]$b.DcEpp) | Out-Null }
+                        if ($b.PSObject.Properties['AcEpp1'] -and [int]$b.AcEpp1 -ge 0) { & powercfg.exe /setacvalueindex $p '54533251-82be-4824-96c1-47b60b740d00' '36687f9e-e3a5-4dbf-b1dc-15eb381c6864' ([uint32]$b.AcEpp1) | Out-Null }
+                        if ($b.PSObject.Properties['DcEpp1'] -and [int]$b.DcEpp1 -ge 0) { & powercfg.exe /setdcvalueindex $p '54533251-82be-4824-96c1-47b60b740d00' '36687f9e-e3a5-4dbf-b1dc-15eb381c6864' ([uint32]$b.DcEpp1) | Out-Null }
+                        if ($b.PSObject.Properties['DcWifi'] -and [int]$b.DcWifi -ge 0) { & powercfg.exe /setdcvalueindex $p '19cbb8fa-5279-450e-9fac-8a3d5fedd0c1' '12bbebe6-58d6-4636-95bb-3217ef867c1a' ([uint32]$b.DcWifi) | Out-Null }
+                        if ($b.PSObject.Properties['DcAspm'] -and [int]$b.DcAspm -ge 0) { & powercfg.exe /setdcvalueindex $p '501a4d13-42af-4429-9fd1-a8218c268e20' 'ee12f906-d277-404b-b6da-e5fa1a576df5' ([uint32]$b.DcAspm) | Out-Null }
+                        if ($b.PSObject.Properties['DcNetSb'] -and [int]$b.DcNetSb -ge 0) { & powercfg.exe /setdcvalueindex $p 'fea3413e-7e05-4911-9a71-700331f1c294' 'f15576e8-98b7-4186-b944-eafa664402d9' ([uint32]$b.DcNetSb) | Out-Null }
+                        & powercfg.exe /setactive $p | Out-Null
+                    }
+                    $results += [PSCustomObject]@{ Id = $id; Name = 'Legacy OPT-DC Profile'; Status = 'REVERTED'; Reason = 'Restored legacy baseline' }
+                } catch {
+                    $results += [PSCustomObject]@{ Id = $id; Name = 'Legacy OPT-DC Profile'; Status = 'REVERT_WARN'; Reason = $_.Exception.Message }
+                }
+            }
+            continue
+        }
+        $t = $tweakById[$id]
         if (-not $t.ContainsKey('Revert') -or $null -eq $t.Revert) {
             $results += [PSCustomObject]@{ Id = $id; Name = $t.Name; Status = 'SKIPPED_NON_REVERSIBLE'; Reason = 'Store/Temp cleanup' }
             continue
@@ -344,7 +366,7 @@ function Invoke-WinOptDriftCheck {
         if ($ignored -contains $id) { continue }
         if (-not $tweakById.ContainsKey($id)) { continue }
         $t = $tweakById[$id]
-        if ($t.Id -eq 'MNT-01') { $intact++; continue } # temp cleanup is transient
+        if ($t.Id -in @('MNT-01','MNT-03','OPT-35')) { $intact++; continue } # transient cleanups
         $r = Invoke-WinOptTweak -Tweak $t -Env $Env -IsDryRun:$true
         if ($r.Status -eq 'WOULD_APPLY') {
             $drifted.Add($r)

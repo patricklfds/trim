@@ -222,6 +222,9 @@ function Get-WinOptEnvironment {
         AcOnline                    = $acOnline
         ActivePlanGuid              = $activePlanGuid
         IsBalancedPlan              = $isBalancedPlan
+        Manufacturer                = if ($cs -and $cs.Manufacturer) { ([string]$cs.Manufacturer).Trim() } else { '' }
+        Model                       = if ($cs -and $cs.Model) { ([string]$cs.Model).Trim() } else { '' }
+        HiberFilePresent            = [bool]$powerCaps.HiberFilePresent
         CurrentSid                  = $currentSid
         InteractiveSid              = $interactiveSid
         UserHiveRoot                = $userHiveRoot

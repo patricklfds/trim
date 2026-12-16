@@ -6,7 +6,7 @@
 
 Zero external binaries · Plain-text auditable · Anti-cheat safe · 100% reversible
 
-[![Version](https://img.shields.io/badge/version-3.1.0-111827?style=flat-square)](https://github.com/patricklfds/trim)
+[![Version](https://img.shields.io/badge/version-4.0.0-111827?style=flat-square)](https://github.com/patricklfds/trim)
 [![CI](https://img.shields.io/github/actions/workflow/status/patricklfds/trim/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/patricklfds/trim/actions/workflows/ci.yml)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0ea5e9?style=flat-square)](#quick-start)
 [![PowerShell](https://img.shields.io/badge/PowerShell-5.1%2B-2563eb?style=flat-square)](#quick-start)
@@ -28,7 +28,7 @@ irm https://raw.githubusercontent.com/patricklfds/trim/main/dist/trim.ps1 | iex
 `trim` probes your hardware first and **pauses before making any changes**:
 
 ```text
-  trim  v3.0.0                                                     [ LIVE ]
+  trim  v4.0.0                                                     [ LIVE ]
   ──────────────────────────────────────────────────────────────────────────
   system     Windows 11 Home (26300) · 12th Gen Intel Core i7-12700H (14C Hybrid)
   hardware   31.7 GB RAM · S0ix Laptop (AC) · vgk, vgc protected
@@ -36,7 +36,7 @@ irm https://raw.githubusercontent.com/patricklfds/trim/main/dist/trim.ps1 | iex
 
   ✓  Hardware & safety probe                                         142 ms
 
-  Ready to evaluate 107 safe optimizations (100% reversible, zero security/update/anti-cheat changes).
+  Ready to evaluate 154 safe optimizations (100% reversible, zero security/update/anti-cheat changes).
   [Enter] Optimize  [D] Dry-Run  [C] Drift  [B] Bench  [G] GUI  [R] Revert  [Q] Cancel
 ```
 
@@ -71,15 +71,17 @@ Most Windows optimizers fall into two traps: static tweak lists that apply dange
 
 ---
 
-## What `trim` v3.0 optimizes
+## What `trim` v4.0 optimizes
 
-Every single tweak in `trim` passed a line-by-line engineering audit requiring **zero bugs**, **100% safety**, and **strictly positive (`> 0`) impact**.
+Every single tweak in `trim` passed a line-by-line adversarial QA audit requiring **zero bugs**, **100% safety**, and **strictly positive (`> 0`) impact**.
 
 - **CPU, Scheduler & Power:** Closes Windows 11 `Balanced` Best Performance overlay gaps (`PERFBOOSTPOL=100`, `PERFCHECK=15`, topology-aware `LATENCYHINTUNPARK` across 2-tier and 3-tier Hybrid CPUs, AC-only `LATENCYHINTEPP=0`, and desktop `PERFEPP`/`PERFEPP1=0`), enables Game Mode, repairs disabled boost/idle states, disables Fast Startup (keeping Hibernate intact), WPBT, and Fault Tolerant Heap (`FTH`). Automatically protects Intel Thread Director, AMD Dual-CCD X3D core parking, and S0ix laptops.
 - **GPU, Display, Audio & Input:** Disables Game DVR background capture (X3D-safe), enables VRR and Win11 Windowed Game Optimizations (token-preserving), enables discrete GPU MSI mode, repairs disabled AMD UMD Shader Cache, disables communications audio ducking, suppresses accessibility shortcut popups (skipping active accessibility users), and disables desktop USB/audio/Bluetooth idle wake-lag.
-- **Storage, Memory & Search:** Auto-discovers Steam, Epic, Riot, and Xbox game libraries and excludes them from Windows Search via COM (`ISearchCrawlScopeManager`) while keeping Start Menu search instant. Verifies TRIM & `ScheduledDefrag`, fixes NTFS LastAccess, sets non-system 8.3 short names, repairs disabled disk write caching (preserving buffer flushing), repairs `ClearPageFileAtShutdown` & `PageCombining`, stops Delivery Optimization P2P, and cleans expired `>24h` Temp/WER reports.
-- **Network:** Enforces healthy TCP (`CUBIC`, RSS, Normal Auto-Tuning, `ScalingHeuristics`/`NonSackRttResiliency` repair, repairs broken `bbr2`), repairs `EnablePMTUDiscovery`, disables Wi-Fi RSC (catching unsupported Wi-Fi 6E/7 cards cleanly), sets AC Wi-Fi power to Max Performance, and disables Ethernet energy-saving & Intel I225/I226 / Realtek RTL8125 DMA coalescing keywords (preserving Wake-on-LAN and skipping active RDP).
-- **Debloat, Privacy & Win11 24H2/25H2 AI:** Removes 8 allowlist-guarded Microsoft bloat stubs, applies official ADMX/Group Policy keys for Telemetry (Insiders-safe), Recall (`AllowRecallExport=0`), Click to Do, Settings AI Agent, 25H2 MCP Agent Connectors, Copilot, Notepad AI, Paint GenAI (preserving Remove Background), desktop Edge policies (local GenAI model block, startup boost, sidebar, rewards, telemetry), 25+ verified telemetry/diagnostic tasks, surgical background RAM blocks (`WebExperience`, `GameAssist`), and safe service demotions.
+- **System Stability & Self-Healing:** Repairs harmful third-party kernel memory/shell myths (`DisablePagingExecutive`, `LargeSystemCache`, `IoPageLockLimit`, `AlwaysUnloadDll`), repairs disabled `AutoRestartShell`, GPU `TdrLevel`, BSOD crash dump locks, NTFS online self-healing, `StartComponentCleanup` (`WinSxS`), and disabled `VSS`/`swprv` System Restore services.
+- **Storage Longevity, Memory & Search:** Auto-discovers Steam, Epic, Riot, and Xbox game libraries and excludes them from Windows Search via COM (`ISearchCrawlScopeManager`). Verifies TRIM & `ScheduledDefrag`, fixes NTFS LastAccess, sets non-system 8.3 short names, disables HDD-era `ReadyBoot` circular boot-trace writes on SSD/NVMe, repairs disabled disk write caching (preserving buffer flushing), stops Delivery Optimization P2P (Home & Pro), and cleans expired Temp/WER/DO cache and stale `>30d` crash dumps.
+- **Network Performance & Privacy:** Enforces healthy TCP (`CUBIC`, RSS, Normal Auto-Tuning, repairs `bbr2`), repairs `EnablePMTUDiscovery`, disables Wi-Fi RSC and Ethernet energy-saving/2.5GbE DMA keywords, disables deprecated LLMNR, Wi-Fi Sense, and obsolete 6to4/ISATAP tunnels (preserving Teredo for Xbox Live), enforces RFC 8981 IPv6 privacy extensions and CIS L1 TCP/IP anti-spoofing, and auto-enables DNS-over-HTTPS (with fallback) when your active DNS already supports DoH.
+- **Debloat, Privacy & Win11 24H2/25H2 AI:** Removes 8 allowlist-guarded Microsoft bloat stubs, applies CIS L1 & official ADMX policies for Telemetry, Recall (`AllowRecallExport=0`), Click to Do, Settings AI Agent, 25H2 MCP Agent Connectors, Copilot, Notepad AI, Paint GenAI, Spotlight UI ads (preserving Lock Screen wallpapers), Edge 138+ AI/privacy/Sleeping Tabs policies, gated AMD/Intel/NVIDIA/Office/Dev-CLI telemetry, 25+ verified telemetry tasks, and surgical background RAM blocks (`WebExperience`, `GameAssist`).
+- **Safe Security Hygiene & Laptop Battery Efficiency:** Hardens removable-media AutoRun/AutoPlay (CIS L1), blocks WDigest cleartext credential caching, disables inbound SMBv1 Server, repairs Mark-of-the-Web, disables Lock Screen Camera (keeping Windows Hello), restricts anonymous SAM enumeration, and automatically applies a zero-AC-impact **Laptop DC-Battery Suite** (S0ix Disconnected Standby to stop hot-bag drain, DC Efficient Aggressive boost, topology-aware DC EPP=70, DC ASPM/Wi-Fi/Energy Saver 30%, and Win11 DC Best Power Efficiency overlay).
 
 <details>
 <summary><b>View interactive modes, CLI flags & read-only advisories</b></summary>

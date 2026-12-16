@@ -209,13 +209,19 @@ Assert-True 'F7 (VM+RDP): GPU-06, HW-01, NET-02, NET-04 all skipped' ((-not (Tes
 Assert-True 'v2.0: Test-TrimSafeGameRoot rejects C:\ and C:\Program Files' ((-not (Test-TrimSafeGameRoot 'C:\')) -and (-not (Test-TrimSafeGameRoot 'C:\Program Files')) -and (-not (Test-TrimSafeGameRoot 'C:\Users')))
 Assert-True 'v2.0: V2-CPU-01 (PERFEPP=0) eligible on Desktop, skipped on Laptop' ((Test-Predicate 'V2-CPU-01' $f1) -and (-not (Test-Predicate 'V2-CPU-01' $f3)))
 Assert-True 'v2.0: V2-CPU-04 (LatencyHint) skipped on AMD Dual-CCD X3D, eligible on Intel Hybrid' ((-not (Test-Predicate 'V2-CPU-04' $f1)) -and (Test-Predicate 'V2-CPU-04' $f2))
-Assert-True 'v2.0: OPT-DC (Laptop AC/DC) eligible on Laptop, skipped on Desktop' ((Test-Predicate 'OPT-DC' $f3) -and (-not (Test-Predicate 'OPT-DC' $f1)))
+Assert-True 'v4.0: EFF-DC-01 (S0ix Disconnected Standby) eligible on S0ix Laptop, skipped on Desktop' ((Test-Predicate 'EFF-DC-01' $f3) -and (-not (Test-Predicate 'EFF-DC-01' $f1)))
+Assert-True 'v4.0: OPT-EFF-01 (DC Turbo Off) eligible on Laptop, skipped on Desktop' ((Test-Predicate 'OPT-EFF-01' $f3) -and (-not (Test-Predicate 'OPT-EFF-01' $f1)))
+Assert-True 'v4.0: HW-18 (ReadyBoot ETW) eligible on SSD bare-metal, skipped on HDD and VM' ((Test-Predicate 'HW-18' $f1) -and (-not (Test-Predicate 'HW-18' $f5)) -and (-not (Test-Predicate 'HW-18' $f7)))
+Assert-True 'v4.0: OPT-SEC-05 (RunAsPPL=2) eligible on Win11 22H2+, skipped on Win10 22H2' ((Test-Predicate 'OPT-SEC-05' $f1) -and (-not (Test-Predicate 'OPT-SEC-05' $f5)))
+Assert-True 'v4.0: OPT-SEC-PS2 (PS 2.0) eligible on Win10 (<26100), skipped on Win11 24H2+' ((Test-Predicate 'OPT-SEC-PS2' $f5) -and (-not (Test-Predicate 'OPT-SEC-PS2' $f1)))
+Assert-True 'v4.0: PRV-15 (DataCollection caps) skipped on Insider' (-not (Test-Predicate 'PRV-15' $f6))
+Assert-True 'v4.0: Rejected/retired IDs absent (PRV-21, STB-10, OPT-DC, OPT-NET-04, OPT-SEC-03)' ((-not $byId.ContainsKey('PRV-21')) -and (-not $byId.ContainsKey('STB-10')) -and (-not $byId.ContainsKey('OPT-DC')) -and (-not $byId.ContainsKey('OPT-NET-04')) -and (-not $byId.ContainsKey('OPT-SEC-03')))
 Assert-True 'v2.0: NET-05 (URO) skipped on Win10 22H2 and RDP' ((-not (Test-Predicate 'NET-05' $f5)) -and (-not (Test-Predicate 'NET-05' $f7)))
 Assert-True 'v2.0: MEM-04 (PageCombining) skipped on 8GB RAM and VMs' ((-not (Test-Predicate 'MEM-04' $f5)) -and (-not (Test-Predicate 'MEM-04' $f7)))
 Assert-True 'v3.0: V3-CPU-01 (PERFEPP1) eligible on Hybrid Desktop, skipped on non-Hybrid/Laptop' ((Test-Predicate 'V3-CPU-01' $f2) -and (-not (Test-Predicate 'V3-CPU-01' $f1)) -and (-not (Test-Predicate 'V3-CPU-01' $f3)))
 Assert-True 'v3.0: HW-10 (Disk Idle) skipped when no HDD present' (-not (Test-Predicate 'HW-10' $f1))
 Assert-True 'v3.0: Pruned unsafe/dead tweaks absent (APP-05, SHL-03, DSP-01, SVC-05, OPT-09)' ((-not $byId.ContainsKey('APP-05')) -and (-not $byId.ContainsKey('SHL-03')) -and (-not $byId.ContainsKey('DSP-01')) -and (-not $byId.ContainsKey('SVC-05')) -and (-not $byId.ContainsKey('OPT-09')))
-Assert-True 'v3.0: Total catalog audited & non-empty (>=95 tweaks)' ($all.Count -ge 95) "Count=$($all.Count)"
+Assert-True 'v4.0: Total catalog audited & expanded (>=170 tweaks)' ($all.Count -ge 170) "Count=$($all.Count)"
 
 Write-Host ''
 Write-Host "=== QA SUMMARY: $passed PASSED, $failed FAILED ===" -ForegroundColor $(if ($failed -eq 0) { 'Green' } else { 'Red' })

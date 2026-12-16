@@ -297,6 +297,450 @@ function Get-WinOptAdvisories {
         }
     } catch {}
 
+    # =========================================================================
+    # v4.0 ZERO-WRITE ADVISORIES (ADV-22..ADV-42)
+    # =========================================================================
+
+    # ADV-22: Plaintext / Unencrypted DNS on Win11 (Network Privacy)
+    if ($Env.IsWin11) {
+        try {
+            if (Get-Command 'Get-DnsClientDohServerAddress' -ErrorAction SilentlyContinue) {
+                $dohSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+                foreach ($d in @(Get-DnsClientDohServerAddress -ErrorAction SilentlyContinue)) {
+                    if ($d -and $d.ServerAddress) { [void]$dohSet.Add([string]$d.ServerAddress) }
+                }
+                $nics = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) { $Env.Cache.UpNics } else { @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' }) }
+                $hasDohIp = $false
+                $hasAnyDns = $false
+                foreach ($n in @($nics)) {
+                    $dnsList = @(Get-DnsClientServerAddress -InterfaceIndex $n.ifIndex -ErrorAction SilentlyContinue | ForEach-Object { $_.ServerAddresses })
+                    foreach ($ip in $dnsList) {
+                        if ($ip) {
+                            $hasAnyDns = $true
+                            if ($dohSet.Contains([string]$ip)) { $hasDohIp = $true }
+                        }
+                    }
+                }
+                if ($hasAnyDns -and -not $hasDohIp) {
+                    $adv.Add([PSCustomObject]@{ Id = 'ADV-22'; Severity = 'INFO'; Message = 'Active DNS is not in Windows DoH template list (plaintext ISP/router DNS, unless your router/Pi-hole forwards over DoH/DoT).' })
+                }
+            }
+        } catch {}
+    }
+
+    # ADV-23: Legacy SMBv1 or Insecure Guest Auth (Fast Registry-Only Check)
+    try {
+        $smb1Srv = Get-WinOptRegSnapshot -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters' -Name 'SMB1'
+        $smb1Cli = Get-WinOptRegSnapshot -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\mrxsmb10' -Name 'Start'
+        $guest   = Get-WinOptRegSnapshot -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters' -Name 'AllowInsecureGuestAuth'
+        $issues = @()
+        if ($smb1Srv.Existed -and [int]$smb1Srv.Value -eq 1) { $issues += 'SMBv1 Server' }
+        if ($smb1Cli.Existed -and [int]$smb1Cli.Value -lt 4) { $issues += 'SMBv1 Client' }
+        if ($guest.Existed -and [int]$guest.Value -eq 1)     { $issues += 'AllowInsecureGuestAuth=1' }
+        if ($issues.Count -gt 0) {
+            $adv.Add([PSCustomObject]@{ Id = 'ADV-23'; Severity = 'WARN'; Message = "Legacy/insecure SMB configuration detected ($($issues -join ', ')). Consider -OptIn OPT-NET-03 or disabling SMB1 in Windows Features." })
+        }
+    } catch {}
+
+    # ADV-24: Laptop Wi-Fi Random Hardware Addresses OFF (REG_BINARY byte[0])
+    if ($Env.IsLaptop) {
+        try {
+            $nics = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) { $Env.Cache.UpNics } else { @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' }) }
+            $wifi = $nics | Where-Object { $_.MediaType -match '802\.11' -or $_.Name -match 'Wi-Fi|Wireless|WLAN' } | Select-Object -First 1
+            if ($wifi -and $wifi.InterfaceGuid) {
+                $sMac = Get-WinOptRegSnapshot -Path "HKLM:\SOFTWARE\Microsoft\WlanSvc\Interfaces\$($wifi.InterfaceGuid)" -Name 'RandomMacState'
+                $macOff = $false
+                if (-not $sMac.Existed) { $macOff = $true }
+                elseif ($sMac.Type -eq 'Binary' -and $sMac.Value) {
+                    $bytes = [Convert]::FromBase64String([string]$sMac.Value)
+                    if ($bytes.Length -gt 0 -and $bytes[0] -eq 0) { $macOff = $true }
+                } elseif ($sMac.Type -eq 'DWord' -and [int]$sMac.Value -eq 0) { $macOff = $true }
+                if ($macOff) {
+                    $adv.Add([PSCustomObject]@{ Id = 'ADV-24'; Severity = 'INFO'; Message = 'Laptop Wi-Fi Random Hardware Addresses is OFF. Enable in Settings > Network & internet > Wi-Fi for public network privacy.' })
+                }
+            }
+        } catch {}
+    }
+
+    # ADV-25: Broken NCSI Active Probing (Third-Party Debloater Hazard)
+    try {
+        $ncsi1 = Get-WinOptRegSnapshot -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\NlaSvc\Parameters\Internet' -Name 'EnableActiveProbing'
+        $ncsi2 = Get-WinOptRegSnapshot -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\NetworkConnectivityStatusIndicator' -Name 'NoActiveProbe'
+        if (($ncsi1.Existed -and $ncsi1.Type -eq 'DWord' -and [int]$ncsi1.Value -eq 0) -or ($ncsi2.Existed -and $ncsi2.Type -eq 'DWord' -and [int]$ncsi2.Value -eq 1)) {
+            $adv.Add([PSCustomObject]@{ Id = 'ADV-25'; Severity = 'WARN'; Message = 'NCSI Active Probing is disabled (breaks Wi-Fi captive portals, Microsoft Store, and Office activation on Win11).' })
+        }
+    } catch {}
+
+    # ADV-26: Privacy Posture Audit (Optional Telemetry, Standalone Copilot, NonPackaged Location, Aggressive Hosts File)
+    try {
+        $polTel = Get-WinOptRegSnapshot -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection' -Name 'AllowTelemetry'
+        $curTel = Get-WinOptRegSnapshot -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\DataCollection' -Name 'AllowTelemetry'
+        $effTel = if ($polTel.Existed) { [int]$polTel.Value } elseif ($curTel.Existed) { [int]$curTel.Value } else { 3 }
+        if ($effTel -ge 2) {
+            $adv.Add([PSCustomObject]@{ Id = 'ADV-26'; Severity = 'INFO'; Message = "Optional diagnostic telemetry is active (effective AllowTelemetry=$effTel). Apply trim Tier 1 to minimize to Required-only." })
+        }
+        $userAppx = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) { $Env.Cache.UserAppx } else { @() }
+        if ($userAppx | Where-Object { $_.Name -like 'Microsoft.Copilot*' } | Select-Object -First 1) {
+            $adv.Add([PSCustomObject]@{ Id = 'ADV-26'; Severity = 'INFO'; Message = 'Standalone Microsoft.Copilot AppX is installed. Pass -OptIn OPT-PRV-06A to remove.' })
+        }
+        $hostsPath = "$env:SystemRoot\System32\drivers\etc\hosts"
+        if (Test-Path -LiteralPath $hostsPath) {
+            $hInfo = Get-Item -LiteralPath $hostsPath -ErrorAction SilentlyContinue
+            if ($hInfo -and $hInfo.Length -lt 2MB) {
+                $msBlocks = 0
+                foreach ($line in [System.IO.File]::ReadLines($hostsPath)) {
+                    if ($line -match '^\s*(0\.0\.0\.0|127\.0\.0\.1)\s+.*(microsoft\.com|windowsupdate\.com|live\.com|xboxlive\.com)') { $msBlocks++ }
+                }
+                if ($msBlocks -ge 5) {
+                    $adv.Add([PSCustomObject]@{ Id = 'ADV-26'; Severity = 'WARN'; Message = "Detected $msBlocks Microsoft domain block(s) in hosts file (can break Store, Xbox, or Windows Update)." })
+                }
+            }
+        }
+        $locRoot = Resolve-WinOptRegPath -Path 'HKCU*\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location' -Env $Env
+        if (Test-Path $locRoot) {
+            $npPath = Join-Path $locRoot 'NonPackaged'
+            $npActive = 0
+            if (Test-Path $npPath) {
+                foreach ($sk in @(Get-ChildItem -Path $npPath -ErrorAction SilentlyContinue)) {
+                    $lt = Get-WinOptRegSnapshot -Path $sk.PSPath -Name 'LastUsedTimeStart'
+                    if ($lt.Existed -and [long]$lt.Value -gt 0) { $npActive++ }
+                }
+            }
+            if ($npActive -ge 5) {
+                $adv.Add([PSCustomObject]@{ Id = 'ADV-26'; Severity = 'INFO'; Message = "$npActive desktop app(s) have accessed Windows Location Services. Review Settings > Privacy > Location or pass -OptIn OPT-PRV-04." })
+            }
+        }
+    } catch {}
+
+    # ADV-27: Pending Reboot & Stalled CBS Servicing (Excludes noisy PendingFileRenameOperations)
+    try {
+        $pReasons = @()
+        if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') { $pReasons += 'CBS RebootPending' }
+        if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') { $pReasons += 'WU RebootRequired' }
+        $pendXml = "$env:SystemRoot\WinSxS\pending.xml"
+        if (Test-Path -LiteralPath $pendXml) { $pReasons += 'WinSxS\pending.xml' }
+        if ($pReasons.Count -gt 0) {
+            $adv.Add([PSCustomObject]@{ Id = 'ADV-27'; Severity = 'INFO'; Message = "Pending Windows servicing/reboot detected ($($pReasons -join ', ')). Reboot soon to complete updates cleanly." })
+        }
+    } catch {}
+
+    # ADV-28: VSS / System Restore Shadow Storage Cap & Event Health (UInt64 safe for UNBOUNDED)
+    try {
+        if (Test-WinOptIsAdmin) {
+            $ssList = @(Get-CimInstance -ClassName 'Win32_ShadowStorage' -ErrorAction SilentlyContinue)
+            foreach ($ss in $ssList) {
+                if ($ss -and $null -ne $ss.MaxSpace) {
+                    $maxU64 = [uint64]$ss.MaxSpace
+                    if ($maxU64 -gt 0 -and $maxU64 -lt [uint64]3GB) {
+                        $gb = [math]::Round($maxU64 / 1GB, 2)
+                        $adv.Add([PSCustomObject]@{ Id = 'ADV-28'; Severity = 'WARN'; Message = "System Restore VSS max shadow storage is only $gb GB (<3 GB may cause Restore Points to fail silently)." })
+                        break
+                    }
+                }
+            }
+        }
+        $vssEvs = @(Get-WinEvent -LogName 'Application' -FilterXPath "*[System[TimeCreated[timediff(@SystemTime) <= 1209600000] and Provider[@Name='VSS'] and (EventID=8193 or EventID=12289 or EventID=12293)]]" -MaxEvents 20 -ErrorAction SilentlyContinue)
+        if ($vssEvs.Count -gt 0) {
+            $adv.Add([PSCustomObject]@{ Id = 'ADV-28'; Severity = 'WARN'; Message = "$($vssEvs.Count) VSS error event(s) in Application log (last 14 days). Check System Protection health." })
+        }
+    } catch {}
+
+    # ADV-29: 14-Day BSOD BugChecks & Stale MEMORY.DMP (>2 GB, >30d)
+    try {
+        $bsods = @(Get-WinEvent -LogName 'System' -FilterXPath "*[System[TimeCreated[timediff(@SystemTime) <= 1209600000] and Provider[@Name='Microsoft-Windows-WER-SystemErrorReporting'] and EventID=1001]]" -MaxEvents 10 -ErrorAction SilentlyContinue)
+        if ($bsods.Count -gt 0) {
+            $codes = @()
+            foreach ($b in $bsods) {
+                try {
+                    $x = [xml]$b.ToXml()
+                    $node = $x.Event.EventData.Data[0]
+                    $c = if ($node -is [System.Xml.XmlElement]) { $node.InnerText } else { [string]$node }
+                    if ($c) { $codes += $c.Split(' ')[0] }
+                } catch {}
+            }
+            $uniq = @($codes | Select-Object -Unique | Select-Object -First 3) -join ', '
+            $adv.Add([PSCustomObject]@{ Id = 'ADV-29'; Severity = 'WARN'; Message = "$($bsods.Count) BSOD BugCheck(s) in last 14 days$(if ($uniq) { " ($uniq)" }). Inspect C:\Windows\Minidump." })
+        }
+        $mdmp = Get-Item -LiteralPath "$env:SystemRoot\MEMORY.DMP" -ErrorAction SilentlyContinue
+        if ($mdmp -and $mdmp.Length -ge 2GB -and $mdmp.LastWriteTime -lt (Get-Date).AddDays(-30)) {
+            $gb = [math]::Round($mdmp.Length / 1GB, 1)
+            $adv.Add([PSCustomObject]@{ Id = 'ADV-29'; Severity = 'INFO'; Message = "Stale MEMORY.DMP ($gb GB, >30 days old) found in $env:SystemRoot. Tier 1 MNT-03 cleans dumps >30d." })
+        }
+    } catch {}
+
+    # ADV-30: NVMe/SSD SMART Health, Secondary SSD <15% Free & Storage Bus Resets
+    try {
+        $pDisks = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache -and $Env.Cache.PhysicalDisks) { $Env.Cache.PhysicalDisks } else { @(Get-PhysicalDisk -ErrorAction SilentlyContinue) }
+        if (Test-WinOptIsAdmin -and (Get-Command 'Get-StorageReliabilityCounter' -ErrorAction SilentlyContinue)) {
+            foreach ($pd in @($pDisks)) {
+                if (-not $pd) { continue }
+                if ($pd.HealthStatus -and $pd.HealthStatus -ne 'Healthy') {
+                    $adv.Add([PSCustomObject]@{ Id = 'ADV-30'; Severity = 'WARN'; Message = "Disk '$($pd.FriendlyName)' reports HealthStatus=$($pd.HealthStatus). Back up data immediately." })
+                }
+                $rc = Get-StorageReliabilityCounter -PhysicalDisk $pd -ErrorAction SilentlyContinue
+                if (-not $rc) { continue }
+                $wear = if ($rc.PSObject.Properties['Wear'] -and $null -ne $rc.Wear) { [int]$rc.Wear } else { -1 }
+                $temp = if ($rc.PSObject.Properties['Temperature'] -and $null -ne $rc.Temperature) { [int]$rc.Temperature } else { -1 }
+                $rErr = if ($rc.PSObject.Properties['ReadErrorsUncorrected'] -and $null -ne $rc.ReadErrorsUncorrected) { [long]$rc.ReadErrorsUncorrected } else { 0L }
+                $wErr = if ($rc.PSObject.Properties['WriteErrorsUncorrected'] -and $null -ne $rc.WriteErrorsUncorrected) { [long]$rc.WriteErrorsUncorrected } else { 0L }
+                if ($wear -ge 80 -and $wear -le 200) {
+                    $adv.Add([PSCustomObject]@{ Id = 'ADV-30'; Severity = 'WARN'; Message = "SSD '$($pd.FriendlyName)' wear level is at $wear% of rated endurance. Plan replacement/backup." })
+                }
+                if ($temp -ge 70 -and $temp -lt 125) {
+                    $adv.Add([PSCustomObject]@{ Id = 'ADV-30'; Severity = 'WARN'; Message = "SSD '$($pd.FriendlyName)' temperature is $temp C (>=70 C thermal throttling risk). Check heatsink/airflow." })
+                }
+                if (($rErr + $wErr) -gt 0) {
+                    $adv.Add([PSCustomObject]@{ Id = 'ADV-30'; Severity = 'WARN'; Message = "Disk '$($pd.FriendlyName)' reports $($rErr + $wErr) uncorrected read/write media error(s). Back up immediately." })
+                }
+            }
+        }
+        $sysLetter = $env:SystemDrive.TrimEnd(':')
+        $vols = @(Get-Volume -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Fixed' -and $_.Size -gt 0 -and ([string]$_.DriveLetter -ne $sysLetter) })
+        foreach ($v in $vols) {
+            $pct = [math]::Round(($v.SizeRemaining / $v.Size) * 100, 1)
+            if ($pct -lt 15) {
+                $adv.Add([PSCustomObject]@{ Id = 'ADV-30'; Severity = 'WARN'; Message = "Secondary volume $($v.DriveLetter): has only $pct% free space (<15% degrades SSD SLC cache & write longevity)." })
+            }
+        }
+        $stEvs = @(Get-WinEvent -LogName 'System' -FilterXPath "*[System[TimeCreated[timediff(@SystemTime) <= 1209600000] and ((Provider[@Name='Ntfs'] and EventID=55) or ((Provider[@Name='stornvme' or @Name='disk']) and (EventID=129 or EventID=153)))]]" -MaxEvents 20 -ErrorAction SilentlyContinue)
+        $ntfs55 = @($stEvs | Where-Object { $_.Id -eq 55 }).Count
+        $busRst = @($stEvs | Where-Object { $_.Id -in @(129, 153) }).Count
+        if ($ntfs55 -gt 0) { $adv.Add([PSCustomObject]@{ Id = 'ADV-30'; Severity = 'WARN'; Message = "$ntfs55 NTFS corruption event(s) (Event 55) in last 14 days. Run chkdsk /scan." }) }
+        if ($busRst -ge 2) { $adv.Add([PSCustomObject]@{ Id = 'ADV-30'; Severity = 'WARN'; Message = "$busRst storage bus reset/retry event(s) (129/153) in last 14 days. Check NVMe/SATA cable, firmware, or PCIe seating." }) }
+    } catch {}
+
+    # ADV-31: Win11 22H2+ NVMe DirectStorage / BypassIO Blocker Audit (Locale-Independent)
+    if ($Env.BuildNumber -ge 22621 -and $Env.NvmeCount -gt 0 -and (Test-WinOptIsAdmin)) {
+        try {
+            $bio = (& fsutil.exe bypassio state $env:SystemDrive 2>$null) -join "`n"
+            if ($bio -match '\b506\b') {
+                $drvMatch = [regex]::Matches($bio, '([a-zA-Z0-9_\-]+\.sys)') | ForEach-Object { $_.Groups[1].Value } | Where-Object { $_ -ne 'fvevol.sys' } | Select-Object -Unique
+                if ($drvMatch) {
+                    $adv.Add([PSCustomObject]@{ Id = 'ADV-31'; Severity = 'INFO'; Message = "DirectStorage BypassIO blocked on $env:SystemDrive (Status 506) by filter driver(s): $($drvMatch -join ', ')." })
+                }
+            }
+        } catch {}
+    }
+
+    # ADV-32: Fast Zero-DISM Bloat Heuristic (Windows.old, Stale StartComponentCleanup, Desktop hiberfil.sys)
+    try {
+        $winOld = Get-Item -LiteralPath "$env:SystemDrive\Windows.old" -Force -ErrorAction SilentlyContinue
+        if ($winOld -and $winOld.LastWriteTime -lt (Get-Date).AddDays(-10)) {
+            $adv.Add([PSCustomObject]@{ Id = 'ADV-32'; Severity = 'INFO'; Message = "Stale $env:SystemDrive\Windows.old (>10 days old) still present. Run Disk Cleanup > Previous Windows installations to reclaim GBs." })
+        }
+        $sccInfo = Get-ScheduledTaskInfo -TaskPath '\Microsoft\Windows\Servicing\' -TaskName 'StartComponentCleanup' -ErrorAction SilentlyContinue
+        if ($sccInfo -and $sccInfo.LastRunTime -and $sccInfo.LastRunTime.Year -gt 2000 -and $sccInfo.LastRunTime -lt (Get-Date).AddDays(-60)) {
+            $adv.Add([PSCustomObject]@{ Id = 'ADV-32'; Severity = 'INFO'; Message = "WinSxS StartComponentCleanup has not run in >60 days (last: $($sccInfo.LastRunTime.ToString('yyyy-MM-dd')))." })
+        }
+        if ($Env.IsDesktopNonS0ix) {
+            $hb = Get-WinOptRegSnapshot -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power' -Name 'HiberbootEnabled'
+            $hibFile = Get-Item -LiteralPath "$env:SystemDrive\hiberfil.sys" -Force -ErrorAction SilentlyContinue
+            if ($hibFile -and $hibFile.Length -ge 4GB -and $hb.Existed -and [int]$hb.Value -eq 0) {
+                $hGb = [math]::Round($hibFile.Length / 1GB, 1)
+                $adv.Add([PSCustomObject]@{ Id = 'ADV-32'; Severity = 'INFO'; Message = "Desktop hiberfil.sys uses $hGb GB while Fast Startup is off. If you do not use Hibernate, pass -OptIn OPT-07 to reclaim it." })
+            }
+        }
+    } catch {}
+
+    # ADV-33: Kernel Non-Paged Pool Leak Indicator (> Max(2 GB, 10% RAM))
+    try {
+        $memPerf = Get-CimInstance -ClassName 'Win32_PerfFormattedData_PerfOS_Memory' -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($memPerf -and $memPerf.PoolNonpagedBytes) {
+            $npBytes = [long]$memPerf.PoolNonpagedBytes
+            $thresh  = [long][math]::Max(2GB, [long]($Env.RamGb * 0.10 * 1GB))
+            if ($npBytes -gt $thresh) {
+                $npGb = [math]::Round($npBytes / 1GB, 2)
+                $adv.Add([PSCustomObject]@{ Id = 'ADV-33'; Severity = 'WARN'; Message = "High Kernel Non-Paged Pool ($npGb GB). Possible kernel driver memory leak (check Killer/RGB/AV drivers via poolmon)." })
+            }
+        }
+    } catch {}
+
+    # ADV-34: Read-Only BCD Timer Override Check (Never mutates BCD)
+    if ($Env.IsBareMetalX64 -and (Test-WinOptIsAdmin)) {
+        try {
+            $bcdOut = (& bcdedit.exe /enum '{current}' 2>$null) -join "`n"
+            $found = @()
+            foreach ($tok in @('useplatformclock','disabledynamictick','useplatformtick','tscsyncpolicy')) {
+                if ($bcdOut -match "(?im)^\s*$tok\s+") { $found += $tok }
+            }
+            if ($found.Count -gt 0) {
+                $adv.Add([PSCustomObject]@{ Id = 'ADV-34'; Severity = 'WARN'; Message = "Legacy BCD timer override(s) active ($($found -join ', ')). These often add DPC latency/stutter on modern Windows; reset via elevated BCD tool if unintended." })
+            }
+        } catch {}
+    }
+
+    # ADV-35: Vendor-Agnostic CPU Thermal / Firmware Throttling (Separate XPath + 5-Min Episode Dedup)
+    try {
+        $ev37 = @(Get-WinEvent -LogName 'System' -FilterXPath "*[System[TimeCreated[timediff(@SystemTime) <= 1209600000] and Provider[@Name='Microsoft-Windows-Kernel-Processor-Power'] and EventID=37]]" -MaxEvents 200 -ErrorAction SilentlyContinue)
+        if ($ev37.Count -gt 0) {
+            $sorted = $ev37 | Sort-Object TimeCreated
+            $episodes = 0
+            $lastEp = [datetime]::MinValue
+            foreach ($e in $sorted) {
+                if (($e.TimeCreated - $lastEp).TotalMinutes -ge 5) {
+                    $episodes++
+                    $lastEp = $e.TimeCreated
+                }
+            }
+            if ($episodes -ge 3) {
+                $adv.Add([PSCustomObject]@{ Id = 'ADV-35'; Severity = 'WARN'; Message = "CPU firmware/thermal throttling detected ($episodes distinct episode(s) of Kernel-Processor-Power 37 in 14 days). Check cooling/dust/paste." })
+            }
+        }
+    } catch {}
+
+    # ADV-36: Laptop Battery Cycle Count & OEM 80% Charge-Cap Guidance
+    if ($Env.IsLaptop -and -not $Env.IsVm) {
+        try {
+            $bCycle = $null
+            try { $bCycle = Get-CimInstance -Namespace 'root\WMI' -ClassName 'BatteryCycleCount' -ErrorAction SilentlyContinue | Select-Object -First 1 } catch {}
+            if ($bCycle -and $bCycle.PSObject.Properties['CycleCount'] -and [int]$bCycle.CycleCount -ge 300) {
+                $adv.Add([PSCustomObject]@{ Id = 'ADV-36'; Severity = 'INFO'; Message = "Laptop battery has $($bCycle.CycleCount) charge cycles (>=300). Expect gradual capacity wear." })
+            }
+            if ($Env.AcOnline) {
+                $bFull = Get-CimInstance -Namespace 'root\WMI' -ClassName 'BatteryFullChargedCapacity' -ErrorAction SilentlyContinue | Select-Object -First 1
+                $bStat = Get-CimInstance -Namespace 'root\WMI' -ClassName 'BatteryStatus' -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($bFull -and $bStat -and $bFull.FullChargedCapacity -gt 0 -and $bStat.RemainingCapacity -gt 0 -and $bStat.RemainingCapacity -le ($bFull.FullChargedCapacity * 1.15)) {
+                    $pct = ($bStat.RemainingCapacity / $bFull.FullChargedCapacity)
+                    if ($pct -ge 0.97) {
+                        $mfr = if ($Env.PSObject.Properties['Manufacturer']) { [string]$Env.Manufacturer } else { '' }
+                        $tool = switch -Regex ($mfr) {
+                            'Lenovo'       { 'Lenovo Vantage (Conservation Mode)' }
+                            'ASUS'         { 'MyASUS or G-Helper (80% Charge Limit)' }
+                            'Dell'         { 'Dell Power Manager / BIOS (Primarily AC Use)' }
+                            'HP|Hewlett'   { 'HP BIOS Battery Care Function (80%)' }
+                            'Acer'         { 'Acer Care Center (Battery Charge Limit)' }
+                            'MSI'          { 'MSI Center (Best for Battery 60-80%)' }
+                            'Avell|CLEVO|Tongfang' { 'OEM Control Center (FlexiCharger / 80% Cap)' }
+                            'Framework'    { 'Framework BIOS (Charge Limit 80%)' }
+                            default        { 'your OEM battery utility or BIOS (80% Charge Limit)' }
+                        }
+                        $adv.Add([PSCustomObject]@{ Id = 'ADV-36'; Severity = 'INFO'; Message = "Laptop is pinned at $([math]::Round($pct * 100))% on AC. Enable an 80% charge cap in $tool to double battery lifespan." })
+                    }
+                }
+            }
+        } catch {}
+    }
+
+    # ADV-37: S0ix Wake-Storm (506-Only >=80/7d) & Win11 DC Overlay Check on AC
+    if ($Env.IsLaptop -and $Env.IsS0ix) {
+        try {
+            $ev506 = @(Get-WinEvent -LogName 'System' -FilterXPath "*[System[TimeCreated[timediff(@SystemTime) <= 604800000] and Provider[@Name='Microsoft-Windows-Kernel-Power'] and EventID=506]]" -MaxEvents 100 -ErrorAction SilentlyContinue)
+            if ($ev506.Count -ge 80) {
+                $adv.Add([PSCustomObject]@{ Id = 'ADV-37'; Severity = 'WARN'; Message = "S0ix Modern Standby wake-storm detected ($($ev506.Count) standby entries in 7 days). Run 'powercfg /sleepstudy' or use -LaptopDc." })
+            }
+            if ($Env.IsWin11 -and $Env.IsBalancedPlan -and $Env.AcOnline) {
+                $dcOv = Get-WinOptRegSnapshot -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes' -Name 'ActiveOverlayDcPowerScheme'
+                if ($dcOv.Existed -and ([string]$dcOv.Value).ToLowerInvariant() -eq 'ded574b5-45a0-4f42-8737-46345c09c238') {
+                    $adv.Add([PSCustomObject]@{ Id = 'ADV-37'; Severity = 'INFO'; Message = 'Win11 DC battery Power Mode is set to Best Performance. Switch Power Mode to Best Power Efficiency while unplugged.' })
+                }
+            }
+        } catch {}
+    }
+
+    # ADV-38: Defender Tamper Protection & PUA Protection Posture (3rd-Party AV Aware)
+    try {
+        $thirdPartyAv = $false
+        $avs = @(Get-CimInstance -Namespace 'root\SecurityCenter2' -ClassName 'AntiVirusProduct' -ErrorAction SilentlyContinue)
+        foreach ($a in $avs) {
+            if ($a.displayName -and $a.displayName -notmatch 'Windows Defender|Microsoft Defender' -and (([int]$a.productState -band 0x1000) -ne 0)) {
+                $thirdPartyAv = $true
+            }
+        }
+        if (-not $thirdPartyAv -and (Get-Command 'Get-MpComputerStatus' -ErrorAction SilentlyContinue)) {
+            $mp = Get-MpComputerStatus -ErrorAction SilentlyContinue
+            if ($mp -and $mp.PSObject.Properties['IsTamperProtected'] -and (-not [bool]$mp.IsTamperProtected)) {
+                $adv.Add([PSCustomObject]@{ Id = 'ADV-38'; Severity = 'WARN'; Message = 'Microsoft Defender Tamper Protection is OFF. Enable in Windows Security > Virus & threat protection.' })
+            }
+            if (Get-Command 'Get-MpPreference' -ErrorAction SilentlyContinue) {
+                $pref = Get-MpPreference -ErrorAction SilentlyContinue
+                if ($pref -and $pref.PSObject.Properties['PUAProtection'] -and [int]$pref.PUAProtection -eq 0) {
+                    $adv.Add([PSCustomObject]@{ Id = 'ADV-38'; Severity = 'INFO'; Message = 'Defender PUA (adware/crapware) protection is OFF. Consider enabling in Windows Security > App & browser control.' })
+                }
+            }
+        }
+    } catch {}
+
+    # ADV-39: SmartScreen & Weakened UAC Posture (Strict $s.Existed Guards)
+    try {
+        $ss1 = Get-WinOptRegSnapshot -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer' -Name 'SmartScreenEnabled'
+        $ss2 = Get-WinOptRegSnapshot -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System' -Name 'EnableSmartScreen'
+        if (($ss1.Existed -and [string]$ss1.Value -eq 'Off') -or ($ss2.Existed -and $ss2.Type -eq 'DWord' -and [int]$ss2.Value -eq 0)) {
+            $adv.Add([PSCustomObject]@{ Id = 'ADV-39'; Severity = 'WARN'; Message = 'Windows SmartScreen is disabled. Re-enable in Windows Security > App & browser control.' })
+        }
+        $uacBase = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+        $cpa = Get-WinOptRegSnapshot -Path $uacBase -Name 'ConsentPromptBehaviorAdmin'
+        $psd = Get-WinOptRegSnapshot -Path $uacBase -Name 'PromptOnSecureDesktop'
+        if (($cpa.Existed -and $cpa.Type -eq 'DWord' -and [int]$cpa.Value -eq 0) -or ($psd.Existed -and $psd.Type -eq 'DWord' -and [int]$psd.Value -eq 0)) {
+            $adv.Add([PSCustomObject]@{ Id = 'ADV-39'; Severity = 'WARN'; Message = 'UAC prompt protection is weakened (silent elevation or non-secure desktop). Review User Account Control settings.' })
+        }
+    } catch {}
+
+    # ADV-40: BitLocker / Device Encryption Recovery Key Safety (CIM GetConversionStatus Method)
+    if (Test-WinOptIsAdmin) {
+        try {
+            $vol = Get-CimInstance -Namespace 'root\CIMV2\Security\MicrosoftVolumeEncryption' -ClassName 'Win32_EncryptableVolume' -ErrorAction SilentlyContinue |
+                Where-Object { $_.DriveLetter -eq $env:SystemDrive } | Select-Object -First 1
+            if ($vol) {
+                $csRes = Invoke-CimMethod -InputObject $vol -MethodName 'GetConversionStatus' -ErrorAction SilentlyContinue
+                $conv = if ($csRes -and $csRes.PSObject.Properties['ConversionStatus']) { [int]$csRes.ConversionStatus } else { 0 }
+                $prot = [int]$vol.ProtectionStatus
+                if ($conv -eq 1 -and $prot -eq 0) {
+                    $adv.Add([PSCustomObject]@{ Id = 'ADV-40'; Severity = 'WARN'; Message = "$env:SystemDrive is encrypted with BitLocker/Device Encryption suspended (ProtectionStatus=0). Back up your 48-digit recovery key before BIOS updates." })
+                } elseif ($prot -eq 1) {
+                    $adv.Add([PSCustomObject]@{ Id = 'ADV-40'; Severity = 'INFO'; Message = "BitLocker/Device Encryption is active on $env:SystemDrive. Verify your 48-digit recovery key is backed up at account.microsoft.com/devices/recoverykey." })
+                }
+            }
+        } catch {}
+    }
+
+    # ADV-41: Secure Boot & TPM 2.0 Readiness (Anti-Cheat & Win11 Baseline; requires Admin for Win32_Tpm)
+    if ($Env.IsBareMetalX64 -and (Test-WinOptIsAdmin)) {
+        try {
+            $sbOff = $false
+            if (Get-Command 'Confirm-SecureBootUEFI' -ErrorAction SilentlyContinue) {
+                try {
+                    if (-not (Confirm-SecureBootUEFI -ErrorAction Stop)) { $sbOff = $true }
+                } catch [System.PlatformNotSupportedException] { $sbOff = $true } catch {}
+            }
+            $tpmBad = $false
+            $tpm = Get-CimInstance -Namespace 'root\CIMV2\Security\MicrosoftTpm' -ClassName 'Win32_Tpm' -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $tpm -or (-not $tpm.IsEnabled_InitialValue) -or (-not $tpm.IsActivated_InitialValue) -or ($tpm.SpecVersion -notlike '2.0*')) {
+                $tpmBad = $true
+            }
+            if ($sbOff -or $tpmBad) {
+                $sev = if ($Env.IsWin11 -or $Env.AntiCheats.Count -gt 0) { 'WARN' } else { 'INFO' }
+                $parts = @()
+                if ($sbOff)  { $parts += 'Secure Boot OFF' }
+                if ($tpmBad) { $parts += 'TPM 2.0 inactive/absent' }
+                $adv.Add([PSCustomObject]@{ Id = 'ADV-41'; Severity = $sev; Message = "Platform security gap ($($parts -join ', ')). Required by Win11 and modern kernel anti-cheats (Vanguard/Javelin/Ricochet)." })
+            }
+        } catch {}
+    }
+
+    # ADV-42: LSA Protection (Wininit Event 12 Aware) & HVCI/VBS Awareness
+    if ($Env.IsBareMetalX64) {
+        try {
+            $pplSnap = Get-WinOptRegSnapshot -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' -Name 'RunAsPPL'
+            $pplRegOn = ($pplSnap.Existed -and $pplSnap.Type -eq 'DWord' -and [int]$pplSnap.Value -in @(1, 2))
+            $pplEvtOn = $false
+            if (-not $pplRegOn) {
+                $w12 = Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Wininit'; Id = 12 } -MaxEvents 1 -ErrorAction SilentlyContinue
+                if ($w12) { $pplEvtOn = $true }
+            }
+            if (-not $pplRegOn -and -not $pplEvtOn) {
+                $hint = if ($Env.BuildNumber -ge 22621) { ' Pass -OptIn OPT-SEC-05 to enable software-reversible LSA Protection.' } else { '' }
+                $adv.Add([PSCustomObject]@{ Id = 'ADV-42'; Severity = 'INFO'; Message = "LSA Protection (RunAsPPL) is not active.$hint" })
+            }
+            $dg = Get-CimInstance -Namespace 'root\Microsoft\Windows\DeviceGuard' -ClassName 'Win32_DeviceGuard' -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($null -ne $dg -and $dg.PSObject.Properties['SecurityServicesRunning']) {
+                $hvciRunning = (@($dg.SecurityServicesRunning) -contains 2)
+                if (-not $hvciRunning) {
+                    $adv.Add([PSCustomObject]@{ Id = 'ADV-42'; Severity = 'INFO'; Message = 'Memory Integrity (HVCI) is OFF. Keep OFF for max FPS on legacy drivers, or enable in Windows Security > Core Isolation for security/Vanguard compliance.' })
+                }
+            }
+        } catch {}
+    }
+
     return $adv.ToArray()
 }
 

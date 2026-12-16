@@ -22,7 +22,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-$script:WinOptVersion     = '3.1.0'
+$script:WinOptVersion     = '4.0.0'
 $script:WinOptRootDir     = Join-Path $env:ProgramData 'trim'
 $script:WinOptSnapDir     = Join-Path $script:WinOptRootDir 'snapshots'
 $script:WinOptReportDir   = Join-Path $script:WinOptRootDir 'reports'
@@ -692,6 +692,9 @@ function Get-WinOptEnvironment {
         AcOnline                    = $acOnline
         ActivePlanGuid              = $activePlanGuid
         IsBalancedPlan              = $isBalancedPlan
+        Manufacturer                = if ($cs -and $cs.Manufacturer) { ([string]$cs.Manufacturer).Trim() } else { '' }
+        Model                       = if ($cs -and $cs.Model) { ([string]$cs.Model).Trim() } else { '' }
+        HiberFilePresent            = [bool]$powerCaps.HiberFilePresent
         CurrentSid                  = $currentSid
         InteractiveSid              = $interactiveSid
         UserHiveRoot                = $userHiveRoot
@@ -1006,10 +1009,32 @@ function Invoke-WinOptRevertAll {
 
     $results = @()
     foreach ($id in $appliedIds) {
-        if (-not $tweakById.ContainsKey($id)) { continue }
-        $t = $tweakById[$id]
         $beforeProp = $base.PSObject.Properties[$id]
         if ($null -eq $beforeProp) { continue }
+        if (-not $tweakById.ContainsKey($id)) {
+            # Legacy v3.1.0 OPT-DC revert shim (retired in v4.0.0 in favor of EFF-DC-* + OPT-EFF-01/02/04)
+            if ($id -eq 'OPT-DC' -and $null -ne $beforeProp.Value) {
+                try {
+                    $b = $beforeProp.Value
+                    $p = [string]$b.Plan
+                    if ($p) {
+                        if ($b.PSObject.Properties['AcEpp'] -and [int]$b.AcEpp -ge 0)   { & powercfg.exe /setacvalueindex $p '54533251-82be-4824-96c1-47b60b740d00' '36687f9e-e3a5-4dbf-b1dc-15eb381c6863' ([uint32]$b.AcEpp) | Out-Null }
+                        if ($b.PSObject.Properties['DcEpp'] -and [int]$b.DcEpp -ge 0)   { & powercfg.exe /setdcvalueindex $p '54533251-82be-4824-96c1-47b60b740d00' '36687f9e-e3a5-4dbf-b1dc-15eb381c6863' ([uint32]$b.DcEpp) | Out-Null }
+                        if ($b.PSObject.Properties['AcEpp1'] -and [int]$b.AcEpp1 -ge 0) { & powercfg.exe /setacvalueindex $p '54533251-82be-4824-96c1-47b60b740d00' '36687f9e-e3a5-4dbf-b1dc-15eb381c6864' ([uint32]$b.AcEpp1) | Out-Null }
+                        if ($b.PSObject.Properties['DcEpp1'] -and [int]$b.DcEpp1 -ge 0) { & powercfg.exe /setdcvalueindex $p '54533251-82be-4824-96c1-47b60b740d00' '36687f9e-e3a5-4dbf-b1dc-15eb381c6864' ([uint32]$b.DcEpp1) | Out-Null }
+                        if ($b.PSObject.Properties['DcWifi'] -and [int]$b.DcWifi -ge 0) { & powercfg.exe /setdcvalueindex $p '19cbb8fa-5279-450e-9fac-8a3d5fedd0c1' '12bbebe6-58d6-4636-95bb-3217ef867c1a' ([uint32]$b.DcWifi) | Out-Null }
+                        if ($b.PSObject.Properties['DcAspm'] -and [int]$b.DcAspm -ge 0) { & powercfg.exe /setdcvalueindex $p '501a4d13-42af-4429-9fd1-a8218c268e20' 'ee12f906-d277-404b-b6da-e5fa1a576df5' ([uint32]$b.DcAspm) | Out-Null }
+                        if ($b.PSObject.Properties['DcNetSb'] -and [int]$b.DcNetSb -ge 0) { & powercfg.exe /setdcvalueindex $p 'fea3413e-7e05-4911-9a71-700331f1c294' 'f15576e8-98b7-4186-b944-eafa664402d9' ([uint32]$b.DcNetSb) | Out-Null }
+                        & powercfg.exe /setactive $p | Out-Null
+                    }
+                    $results += [PSCustomObject]@{ Id = $id; Name = 'Legacy OPT-DC Profile'; Status = 'REVERTED'; Reason = 'Restored legacy baseline' }
+                } catch {
+                    $results += [PSCustomObject]@{ Id = $id; Name = 'Legacy OPT-DC Profile'; Status = 'REVERT_WARN'; Reason = $_.Exception.Message }
+                }
+            }
+            continue
+        }
+        $t = $tweakById[$id]
         if (-not $t.ContainsKey('Revert') -or $null -eq $t.Revert) {
             $results += [PSCustomObject]@{ Id = $id; Name = $t.Name; Status = 'SKIPPED_NON_REVERSIBLE'; Reason = 'Store/Temp cleanup' }
             continue
@@ -1067,7 +1092,7 @@ function Invoke-WinOptDriftCheck {
         if ($ignored -contains $id) { continue }
         if (-not $tweakById.ContainsKey($id)) { continue }
         $t = $tweakById[$id]
-        if ($t.Id -eq 'MNT-01') { $intact++; continue } # temp cleanup is transient
+        if ($t.Id -in @('MNT-01','MNT-03','OPT-35')) { $intact++; continue } # transient cleanups
         $r = Invoke-WinOptTweak -Tweak $t -Env $Env -IsDryRun:$true
         if ($r.Status -eq 'WOULD_APPLY') {
             $drifted.Add($r)
@@ -1695,9 +1720,45 @@ function Get-WinOptTier1Tweaks {
         Revert = { param($Env, $Before) Restore-WinOptRegSnapshot -Snap $Before }
     })
 
-    $tweaks.Add((New-WinOptRegTweak -Id 'STR-04' -Name 'Disable Delivery Optimization P2P Uploads' -Category 'Memory & Storage' -Entries @(
-        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization'; Name = 'DODownloadMode'; Type = 'DWord'; Value = 0 }
-    )))
+    # STR-04 (v4.0): Disable Delivery Optimization P2P + Win11 24H2/25H2 Home Config gap + VPN peer caching
+    $tweaks.Add(@{
+        Id = 'STR-04'; Name = 'Disable Delivery Optimization P2P Uploads (Home & Pro)'; Category = 'Memory & Storage'; Tier = 'Tier1'; Kind = 'Custom'; Criticality = 'Standard'
+        Predicate = { param($Env) if ($Env.IsEnterpriseManaged) { @{ Eligible = $false; Reason = 'Skipped on Domain/MDM' } } else { @{ Eligible = $true; Reason = 'OK' } } }
+        Detect = {
+            param($Env)
+            $entries = @(
+                @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization'; Name = 'DODownloadMode'; Type = 'DWord'; Value = 0 },
+                @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization'; Name = 'DOAllowVPNPeerCaching'; Type = 'DWord'; Value = 0 },
+                @{ Path = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\DeliveryOptimization\Config'; Name = 'DODownloadMode'; Type = 'DWord'; Value = 0 }
+            )
+            $snaps = @()
+            $allOk = $true
+            foreach ($e in $entries) {
+                $s = Get-WinOptRegSnapshot -Path $e.Path -Name $e.Name
+                $snaps += $s
+                if (-not (Test-WinOptRegEqual -Snap $s -Type $e.Type -Expected $e.Value)) { $allOk = $false }
+            }
+            return @{ AlreadyOptimal = $allOk; Before = $snaps; Reason = if ($allOk) { 'Already set' } else { 'Disable DO P2P uploads (Policy + Home Config + VPN)' } }
+        }
+        Apply = {
+            param($Env, $Before)
+            Set-WinOptRegValue -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization' -Name 'DODownloadMode' -Type 'DWord' -Value 0
+            Set-WinOptRegValue -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization' -Name 'DOAllowVPNPeerCaching' -Type 'DWord' -Value 0
+            try { Set-WinOptRegValue -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\DeliveryOptimization\Config' -Name 'DODownloadMode' -Type 'DWord' -Value 0 } catch [System.UnauthorizedAccessException], [System.Security.SecurityException] {}
+        }
+        Verify = {
+            param($Env)
+            $ok1 = Test-WinOptRegEqual -Snap (Get-WinOptRegSnapshot -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization' -Name 'DODownloadMode') -Type 'DWord' -Expected 0
+            $ok2 = Test-WinOptRegEqual -Snap (Get-WinOptRegSnapshot -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization' -Name 'DOAllowVPNPeerCaching') -Type 'DWord' -Expected 0
+            return ($ok1 -and $ok2)
+        }
+        Revert = {
+            param($Env, $Before)
+            foreach ($s in @($Before)) {
+                try { Restore-WinOptRegSnapshot -Snap $s } catch [System.UnauthorizedAccessException], [System.Security.SecurityException] {}
+            }
+        }
+    })
 
     # STR-05 FIXED: deduplicate by InstanceId (handles identical dual NVMe drives) + real Verify
     $tweaks.Add(@{
@@ -2481,6 +2542,591 @@ function Get-WinOptTier1Tweaks {
             return $true
         }
         Revert = { param($Env, $Before) foreach ($s in $Before) { Set-Service -Name $s.Name -StartupType $s.StartType -ErrorAction SilentlyContinue } }
+    })
+
+    # =========================================================================
+    # v4.0 TIER 1: PRIVACY, NETWORK HARDENING, STABILITY, SECURITY & EFFICIENCY
+    # =========================================================================
+    $nonEnterprise = { param($Env) if ($Env.IsEnterpriseManaged) { @{ Eligible = $false; Reason = 'Skipped on Domain/MDM' } } else { @{ Eligible = $true; Reason = 'OK' } } }
+
+    # --- v4.0 Privacy & Telemetry (PRV-14..20, EDG-03, AI-08, TSK-03) ---
+    $tweaks.Add((New-WinOptRegTweak -Id 'PRV-14' -Name 'Enforce CIS Advertising ID & Tailored Experiences Policies' -Category 'Privacy & AI' -Entries @(
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\AdvertisingInfo'; Name = 'DisabledByGroupPolicy'; Type = 'DWord'; Value = 1 },
+        @{ Path = 'HKCU*\Software\Policies\Microsoft\Windows\CloudContent'; Name = 'DisableTailoredExperiencesWithDiagnosticData'; Type = 'DWord'; Value = 1 }
+    )))
+
+    $tweaks.Add(@{
+        Id = 'PRV-15'; Name = 'Cap Diagnostic Log/Dump Uploads & Device Name Telemetry'; Category = 'Privacy & AI'; Tier = 'Tier1'; Kind = 'Custom'; Criticality = 'Standard'
+        Predicate = { param($Env) if ($Env.IsInsider) { @{ Eligible = $false; Reason = 'Skipped on Windows Insider build' } } else { @{ Eligible = $true; Reason = 'OK' } } }
+        Detect = {
+            param($Env)
+            $dc = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection'
+            $maxTel = if ($Env.IsEnterprise) { 0 } else { 1 }
+            $specs = @(
+                @{ Path = $dc; Name = 'MaxTelemetryAllowed'; Type = 'DWord'; Value = $maxTel },
+                @{ Path = $dc; Name = 'LimitDiagnosticLogCollection'; Type = 'DWord'; Value = 1 },
+                @{ Path = $dc; Name = 'LimitDumpCollection'; Type = 'DWord'; Value = 1 },
+                @{ Path = $dc; Name = 'AllowDeviceNameInDiagnosticData'; Type = 'DWord'; Value = 0 }
+            )
+            $snaps = @()
+            $allOk = $true
+            foreach ($sp in $specs) {
+                $s = Get-WinOptRegSnapshot -Path $sp.Path -Name $sp.Name
+                $snaps += $s
+                if (-not (Test-WinOptRegEqual -Snap $s -Type $sp.Type -Expected $sp.Value)) { $allOk = $false }
+            }
+            return @{ AlreadyOptimal = $allOk; Before = $snaps; Reason = if ($allOk) { 'Already capped' } else { "Cap DataCollection uploads (MaxTelemetryAllowed=$maxTel)" } }
+        }
+        Apply = {
+            param($Env, $Before)
+            $dc = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection'
+            $maxTel = if ($Env.IsEnterprise) { 0 } else { 1 }
+            Set-WinOptRegValue -Path $dc -Name 'MaxTelemetryAllowed' -Type 'DWord' -Value $maxTel
+            Set-WinOptRegValue -Path $dc -Name 'LimitDiagnosticLogCollection' -Type 'DWord' -Value 1
+            Set-WinOptRegValue -Path $dc -Name 'LimitDumpCollection' -Type 'DWord' -Value 1
+            Set-WinOptRegValue -Path $dc -Name 'AllowDeviceNameInDiagnosticData' -Type 'DWord' -Value 0
+        }
+        Verify = {
+            param($Env)
+            $dc = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection'
+            $maxTel = if ($Env.IsEnterprise) { 0 } else { 1 }
+            return (
+                (Test-WinOptRegEqual -Snap (Get-WinOptRegSnapshot -Path $dc -Name 'MaxTelemetryAllowed') -Type 'DWord' -Expected $maxTel) -and
+                (Test-WinOptRegEqual -Snap (Get-WinOptRegSnapshot -Path $dc -Name 'LimitDiagnosticLogCollection') -Type 'DWord' -Expected 1) -and
+                (Test-WinOptRegEqual -Snap (Get-WinOptRegSnapshot -Path $dc -Name 'LimitDumpCollection') -Type 'DWord' -Expected 1) -and
+                (Test-WinOptRegEqual -Snap (Get-WinOptRegSnapshot -Path $dc -Name 'AllowDeviceNameInDiagnosticData') -Type 'DWord' -Expected 0)
+            )
+        }
+        Revert = { param($Env, $Before) foreach ($s in @($Before)) { Restore-WinOptRegSnapshot -Snap $s } }
+    })
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'PRV-16' -Name 'Disable AppCompat Telemetry & CEIP (Preserve PCA)' -Category 'Privacy & AI' -Entries @(
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppCompat'; Name = 'AITEnable'; Type = 'DWord'; Value = 0 },
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppCompat'; Name = 'DisableInventory'; Type = 'DWord'; Value = 1 },
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\SQMClient\Windows'; Name = 'CEIPEnable'; Type = 'DWord'; Value = 0 }
+    )))
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'PRV-17' -Name 'Disable Handwriting Error & Data Sharing Telemetry' -Category 'Privacy & AI' -Entries @(
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\HandwritingErrorReports'; Name = 'PreventHandwritingErrorReports'; Type = 'DWord'; Value = 1 },
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\TabletPC'; Name = 'PreventHandwritingDataSharing'; Type = 'DWord'; Value = 1 }
+    )))
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'PRV-18' -Name 'Block WER Supplementary Data Uploads (Keep Local Event Logs)' -Category 'Privacy & AI' -Entries @(
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting'; Name = 'DontSendAdditionalData'; Type = 'DWord'; Value = 1 }
+    )))
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'PRV-19' -Name 'Disable Spotlight Ads in Settings, Welcome & Action Center' -Category 'Privacy & AI' -Entries @(
+        @{ Path = 'HKCU*\Software\Policies\Microsoft\Windows\CloudContent'; Name = 'DisableWindowsSpotlightOnSettings'; Type = 'DWord'; Value = 1 },
+        @{ Path = 'HKCU*\Software\Policies\Microsoft\Windows\CloudContent'; Name = 'DisableWindowsSpotlightWindowsWelcomeExperience'; Type = 'DWord'; Value = 1 },
+        @{ Path = 'HKCU*\Software\Policies\Microsoft\Windows\CloudContent'; Name = 'DisableWindowsSpotlightOnActionCenter'; Type = 'DWord'; Value = 1 }
+    )))
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'PRV-20' -Name 'Opt Out of Browser Website Language List Tracking' -Category 'Privacy & AI' -Entries @(
+        @{ Path = 'HKCU*\Control Panel\International\User Profile'; Name = 'HttpAcceptLanguageOptOut'; Type = 'DWord'; Value = 1 }
+    )))
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'EDG-03' -Name 'Edge 138+ AI Search, Built-In AI APIs & Privacy Policies' -Category 'Edge Policies' -Entries @(
+        @{ Path = $edgeMan; Name = 'EdgeHistoryAISearchEnabled'; Type = 'DWord'; Value = 0 },
+        @{ Path = $edgeMan; Name = 'BuiltInAIAPIsEnabled'; Type = 'DWord'; Value = 0 },
+        @{ Path = $edgeMan; Name = 'AlternateErrorPagesEnabled'; Type = 'DWord'; Value = 0 },
+        @{ Path = $edgeRec; Name = 'PaymentMethodQueryEnabled'; Type = 'DWord'; Value = 0 }
+    )))
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'AI-08' -Name 'Mirror Win11 24H2+ Recall & Click-to-Do Blocks to HKCU' -Category 'Privacy & AI' -Predicate $is24H2 -Entries @(
+        @{ Path = 'HKCU*\Software\Policies\Microsoft\Windows\WindowsAI'; Name = 'DisableClickToDo'; Type = 'DWord'; Value = 1 },
+        @{ Path = 'HKCU*\Software\Policies\Microsoft\Windows\WindowsAI'; Name = 'DisableAIDataAnalysis'; Type = 'DWord'; Value = 1 }
+    )))
+
+    $tweaks.Add(@{
+        Id = 'TSK-03'; Name = 'Disable Remaining Autochk Proxy & ProgramDataUpdater Tasks'; Category = 'Tasks & Services'; Tier = 'Tier1'; Kind = 'ScheduledTask'; Criticality = 'Standard'
+        Predicate = $null
+        Detect = {
+            param($Env)
+            $pairs = @(
+                @{ Path = '\Microsoft\Windows\Autochk\'; Name = 'Proxy' },
+                @{ Path = '\Microsoft\Windows\Application Experience\'; Name = 'ProgramDataUpdater' }
+            )
+            $active = @()
+            foreach ($p in $pairs) {
+                $t = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) { $Env.Cache.Tasks["$($p.Path)$($p.Name)"] } else { Get-ScheduledTask -TaskPath $p.Path -TaskName $p.Name -ErrorAction SilentlyContinue }
+                if ($t -and $t.State -ne 'Disabled') { $active += $p }
+            }
+            return @{ AlreadyOptimal = ($active.Count -eq 0); Before = $active; Reason = if ($active.Count -gt 0) { "Disable $($active.Count) CEIP/AppCompat task(s)" } else { 'Already disabled' } }
+        }
+        Apply  = { param($Env, $Before) foreach ($t in @($Before)) { Disable-ScheduledTask -TaskPath $t.Path -TaskName $t.Name -ErrorAction SilentlyContinue | Out-Null } }
+        Verify = {
+            param($Env)
+            foreach ($p in @(
+                @{ Path = '\Microsoft\Windows\Autochk\'; Name = 'Proxy' },
+                @{ Path = '\Microsoft\Windows\Application Experience\'; Name = 'ProgramDataUpdater' }
+            )) {
+                $t = Get-ScheduledTask -TaskPath $p.Path -TaskName $p.Name -ErrorAction SilentlyContinue
+                if ($t -and $t.State -ne 'Disabled') { return $false }
+            }
+            return $true
+        }
+        Revert = { param($Env, $Before) foreach ($t in @($Before)) { Enable-ScheduledTask -TaskPath $t.Path -TaskName $t.Name -ErrorAction SilentlyContinue | Out-Null } }
+    })
+
+    # --- v4.0 Network Privacy & Protocol Hardening (NET-PRV-01..06) ---
+    $tweaks.Add((New-WinOptRegTweak -Id 'NET-PRV-01' -Name 'Disable Deprecated LLMNR Multicast Name Resolution' -Category 'Network' -Criticality 'NetworkCritical' -Predicate $nonEnterprise -Entries @(
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient'; Name = 'EnableMulticast'; Type = 'DWord'; Value = 0 }
+    )))
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'NET-PRV-02' -Name 'Disable Wi-Fi Sense Open Hotspot Auto-Connect' -Category 'Network' -Criticality 'NetworkCritical' -Entries @(
+        @{ Path = 'HKLM:\SOFTWARE\Microsoft\WcmSvc\wifinetworkmanager\config'; Name = 'AutoConnectAllowedOEM'; Type = 'DWord'; Value = 0 }
+    )))
+
+    $tweaks.Add(@{
+        Id = 'NET-PRV-04'; Name = 'Ensure RFC 8981 IPv6 Privacy Extensions Enabled'; Category = 'Network'; Tier = 'Tier1'; Kind = 'Custom'; Criticality = 'NetworkCritical'
+        Predicate = $nonEnterprise
+        Detect = {
+            param($Env)
+            $p = Get-NetIPv6Protocol -ErrorAction SilentlyContinue
+            if (-not $p) { return @{ AlreadyOptimal = $true; Before = $null; Reason = 'IPv6 protocol cmdlet unavailable' } }
+            $opt = ($p.UseTemporaryAddresses -eq 'Enabled' -and $p.RandomizeIdentifiers -eq 'Enabled')
+            return @{
+                AlreadyOptimal = $opt
+                Before         = @{ UseTemp = [string]$p.UseTemporaryAddresses; RandId = [string]$p.RandomizeIdentifiers }
+                Reason         = if ($opt) { 'IPv6 privacy extensions active' } else { "Enable IPv6 temporary/randomized addresses (was $($p.UseTemporaryAddresses)/$($p.RandomizeIdentifiers))" }
+            }
+        }
+        Apply  = { param($Env, $Before) Set-NetIPv6Protocol -UseTemporaryAddresses Enabled -RandomizeIdentifiers Enabled -ErrorAction Stop }
+        Verify = {
+            param($Env)
+            $p = Get-NetIPv6Protocol -ErrorAction SilentlyContinue
+            return ($null -ne $p -and $p.UseTemporaryAddresses -eq 'Enabled' -and $p.RandomizeIdentifiers -eq 'Enabled')
+        }
+        Revert = {
+            param($Env, $Before)
+            if ($Before -and $Before.UseTemp -and $Before.RandId) {
+                Set-NetIPv6Protocol -UseTemporaryAddresses $Before.UseTemp -RandomizeIdentifiers $Before.RandId -ErrorAction SilentlyContinue
+            }
+        }
+    })
+
+    $tweaks.Add(@{
+        Id = 'NET-PRV-05'; Name = 'Disable Obsolete 6to4 & ISATAP Tunnels (Preserve Teredo)'; Category = 'Network'; Tier = 'Tier1'; Kind = 'Custom'; Criticality = 'NetworkCritical'
+        Predicate = $nonEnterprise
+        Detect = {
+            param($Env)
+            $c6 = Get-Net6to4Configuration -ErrorAction SilentlyContinue
+            $ci = Get-NetIsatapConfiguration -ErrorAction SilentlyContinue
+            if (-not $c6 -and -not $ci) { return @{ AlreadyOptimal = $true; Before = $null; Reason = 'Transition cmdlets unavailable' } }
+            $s6 = if ($c6) { [string]$c6.State } else { 'Disabled' }
+            $si = if ($ci) { [string]$ci.State } else { 'Disabled' }
+            $opt = ($s6 -eq 'Disabled' -and $si -eq 'Disabled')
+            return @{ AlreadyOptimal = $opt; Before = @{ S6 = $s6; Si = $si }; Reason = if ($opt) { '6to4 & ISATAP already disabled' } else { "Disable 6to4 ($s6) & ISATAP ($si)" } }
+        }
+        Apply = {
+            param($Env, $Before)
+            if ($Before.S6 -ne 'Disabled') { Set-Net6to4Configuration -State Disabled -ErrorAction SilentlyContinue }
+            if ($Before.Si -ne 'Disabled') { Set-NetIsatapConfiguration -State Disabled -ErrorAction SilentlyContinue }
+        }
+        Verify = {
+            param($Env)
+            $c6 = Get-Net6to4Configuration -ErrorAction SilentlyContinue
+            $ci = Get-NetIsatapConfiguration -ErrorAction SilentlyContinue
+            $ok6 = (-not $c6) -or ([string]$c6.State -eq 'Disabled')
+            $oki = (-not $ci) -or ([string]$ci.State -eq 'Disabled')
+            return ($ok6 -and $oki)
+        }
+        Revert = {
+            param($Env, $Before)
+            if ($Before) {
+                if ($Before.S6 -and $Before.S6 -ne 'Disabled') { Set-Net6to4Configuration -State $Before.S6 -ErrorAction SilentlyContinue }
+                if ($Before.Si -and $Before.Si -ne 'Disabled') { Set-NetIsatapConfiguration -State $Before.Si -ErrorAction SilentlyContinue }
+            }
+        }
+    })
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'NET-PRV-06' -Name 'Enforce CIS TCP/IP Anti-Spoofing (Source Routing & ICMP Redirect)' -Category 'Network' -Criticality 'NetworkCritical' -Predicate $nonEnterprise -Entries @(
+        @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters'; Name = 'DisableIPSourceRouting'; Type = 'DWord'; Value = 2 },
+        @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters'; Name = 'DisableIPSourceRouting'; Type = 'DWord'; Value = 2 },
+        @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters'; Name = 'EnableICMPRedirect'; Type = 'DWord'; Value = 0 }
+    )))
+
+    # --- v4.0 System Stability & Self-Healing (STB-06..11, STR-08..09, MNT-03) ---
+    $tweaks.Add(@{
+        Id = 'STB-06'; Name = 'Repair Harmful Third-Party Kernel Memory & Shell Myths'; Category = 'Stability'; Tier = 'Tier1'; Kind = 'Custom'; Criticality = 'Standard'
+        Predicate = { param($Env) if ($Env.IsServer) { @{ Eligible = $false; Reason = 'Skipped on Windows Server' } } else { @{ Eligible = $true; Reason = 'OK' } } }
+        Detect = {
+            param($Env)
+            $mm = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management'
+            $bad = @()
+            foreach ($k in @('DisablePagingExecutive','LargeSystemCache','IoPageLockLimit')) {
+                $s = Get-WinOptRegSnapshot -Path $mm -Name $k
+                if ($s.Existed -and $s.Type -eq 'DWord' -and [int]$s.Value -ne 0) { $bad += $s }
+            }
+            $aud = Get-WinOptRegSnapshot -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\AlwaysUnloadDll' -Name '(default)'
+            if ($aud.Existed) {
+                $parsed = 0
+                if ([int]::TryParse([string]$aud.Value, [ref]$parsed) -and $parsed -ne 0) { $bad += $aud }
+            }
+            return @{ AlreadyOptimal = ($bad.Count -eq 0); Before = $bad; Reason = if ($bad.Count -gt 0) { "Repair $($bad.Count) harmful kernel memory/shell override(s)" } else { 'No harmful kernel overrides detected' } }
+        }
+        Apply = {
+            param($Env, $Before)
+            foreach ($s in @($Before)) {
+                if ($s.Path -like '*AlwaysUnloadDll*') {
+                    Set-WinOptRegValue -Path $s.Path -Name '(default)' -Type 'String' -Value '0'
+                } else {
+                    Set-WinOptRegValue -Path $s.Path -Name $s.Name -Type 'DWord' -Value 0
+                }
+            }
+        }
+        Verify = {
+            param($Env)
+            $mm = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management'
+            foreach ($k in @('DisablePagingExecutive','LargeSystemCache','IoPageLockLimit')) {
+                $s = Get-WinOptRegSnapshot -Path $mm -Name $k
+                if ($s.Existed -and $s.Type -eq 'DWord' -and [int]$s.Value -ne 0) { return $false }
+            }
+            return $true
+        }
+        Revert = { param($Env, $Before) foreach ($s in @($Before)) { Restore-WinOptRegSnapshot -Snap $s } }
+    })
+
+    $tweaks.Add(@{
+        Id = 'STB-07'; Name = 'Repair Disabled Explorer Crash Auto-Restart (AutoRestartShell)'; Category = 'Stability'; Tier = 'Tier1'; Kind = 'Custom'; Criticality = 'Standard'
+        Predicate = $nonEnterprise
+        Detect = {
+            param($Env)
+            $wl = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+            $sh = Get-WinOptRegSnapshot -Path $wl -Name 'Shell'
+            if ($sh.Existed -and [string]$sh.Value -notmatch '^explorer(\.exe)?$') {
+                return @{ AlreadyOptimal = $true; Before = $null; Reason = 'Custom shell detected (preserved)' }
+            }
+            $s = Get-WinOptRegSnapshot -Path $wl -Name 'AutoRestartShell'
+            $broken = ($s.Existed -and $s.Type -eq 'DWord' -and [int]$s.Value -eq 0)
+            return @{ AlreadyOptimal = (-not $broken); Before = $s; Reason = if ($broken) { 'Repair AutoRestartShell 0 -> 1' } else { 'AutoRestartShell healthy' } }
+        }
+        Apply  = { param($Env, $Before) Set-WinOptRegValue -Path $Before.Path -Name 'AutoRestartShell' -Type 'DWord' -Value 1 }
+        Verify = { param($Env) return (Test-WinOptRegEqual -Snap (Get-WinOptRegSnapshot -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' -Name 'AutoRestartShell') -Type 'DWord' -Expected 1) }
+        Revert = { param($Env, $Before) Restore-WinOptRegSnapshot -Snap $Before }
+    })
+
+    $tweaks.Add(@{
+        Id = 'STB-08'; Name = 'Repair Disabled GPU TDR Hang Recovery (TdrLevel)'; Category = 'Stability'; Tier = 'Tier1'; Kind = 'Custom'; Criticality = 'DisplayCritical'
+        Predicate = $null
+        Detect = {
+            param($Env)
+            $s = Get-WinOptRegSnapshot -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' -Name 'TdrLevel'
+            $broken = ($s.Existed -and $s.Type -eq 'DWord' -and [int]$s.Value -eq 0)
+            return @{ AlreadyOptimal = (-not $broken); Before = $s; Reason = if ($broken) { 'Repair disabled GPU TDR (TdrLevel 0 -> 3)' } else { 'GPU TDR recovery healthy' } }
+        }
+        Apply  = { param($Env, $Before) Set-WinOptRegValue -Path $Before.Path -Name 'TdrLevel' -Type 'DWord' -Value 3 }
+        Verify = { param($Env) return (Test-WinOptRegEqual -Snap (Get-WinOptRegSnapshot -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' -Name 'TdrLevel') -Type 'DWord' -Expected 3) }
+        Revert = { param($Env, $Before) Restore-WinOptRegSnapshot -Snap $Before }
+    })
+
+    $tweaks.Add(@{
+        Id = 'STB-09'; Name = 'Repair Disabled BSOD Crash Dumps & Overwrite Lock'; Category = 'Stability'; Tier = 'Tier1'; Kind = 'Custom'; Criticality = 'Standard'
+        Predicate = $null
+        Detect = {
+            param($Env)
+            $cc = 'HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl'
+            $cd = Get-WinOptRegSnapshot -Path $cc -Name 'CrashDumpEnabled'
+            $ov = Get-WinOptRegSnapshot -Path $cc -Name 'Overwrite'
+            $cdBad = ($cd.Existed -and $cd.Type -eq 'DWord' -and [int]$cd.Value -eq 0)
+            $ovBad = ($ov.Existed -and $ov.Type -eq 'DWord' -and [int]$ov.Value -eq 0)
+            $opt = (-not $cdBad) -and (-not $ovBad)
+            return @{
+                AlreadyOptimal = $opt
+                Before         = @{ Cd = $cd; Ov = $ov; CdBad = $cdBad; OvBad = $ovBad }
+                Reason         = if ($opt) { 'BSOD crash dump settings healthy' } else { 'Repair CrashDumpEnabled (0->7) / Overwrite (0->1)' }
+            }
+        }
+        Apply = {
+            param($Env, $Before)
+            $cc = 'HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl'
+            if ($Before.CdBad) { Set-WinOptRegValue -Path $cc -Name 'CrashDumpEnabled' -Type 'DWord' -Value 7 }
+            if ($Before.OvBad) { Set-WinOptRegValue -Path $cc -Name 'Overwrite' -Type 'DWord' -Value 1 }
+        }
+        Verify = {
+            param($Env)
+            $cc = 'HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl'
+            $cd = Get-WinOptRegSnapshot -Path $cc -Name 'CrashDumpEnabled'
+            $ov = Get-WinOptRegSnapshot -Path $cc -Name 'Overwrite'
+            $cdOk = (-not $cd.Existed) -or ([int]$cd.Value -ne 0)
+            $ovOk = (-not $ov.Existed) -or ([int]$ov.Value -ne 0)
+            return ($cdOk -and $ovOk)
+        }
+        Revert = {
+            param($Env, $Before)
+            if ($Before.CdBad) { Restore-WinOptRegSnapshot -Snap $Before.Cd }
+            if ($Before.OvBad) { Restore-WinOptRegSnapshot -Snap $Before.Ov }
+        }
+    })
+
+    $tweaks.Add(@{
+        Id = 'STB-11'; Name = 'Repair Disabled NTFS Online Self-Healing'; Category = 'Stability'; Tier = 'Tier1'; Kind = 'Custom'; Criticality = 'StorageCritical'
+        Predicate = $null
+        Detect = {
+            param($Env)
+            if (-not (Test-WinOptIsAdmin)) { return @{ AlreadyOptimal = $true; Before = $null; Reason = 'Requires elevation to query fsutil repair' } }
+            $out = (& fsutil.exe repair query $env:SystemDrive 2>$null) -join ' '
+            if ($out -match '0x([0-9a-fA-F]+)') {
+                $flags = [Convert]::ToInt32($Matches[1], 16)
+                $enabled = (($flags -band 1) -eq 1) -and (($flags -band 0x10) -eq 0)
+                return @{ AlreadyOptimal = $enabled; Before = @{ Flags = $flags }; Reason = if ($enabled) { 'NTFS self-healing active' } else { "Repair NTFS self-healing flags (was 0x$($Matches[1]))" } }
+            }
+            return @{ AlreadyOptimal = $true; Before = $null; Reason = 'Non-NTFS or repair query unsupported' }
+        }
+        Apply = {
+            param($Env, $Before)
+            $target = ([int]$Before.Flags -bor 1) -band (-bnot 0x10)
+            & fsutil.exe repair set $env:SystemDrive ("0x{0:x}" -f $target) | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "fsutil repair set failed with exit code $LASTEXITCODE" }
+        }
+        Verify = {
+            param($Env)
+            $out = (& fsutil.exe repair query $env:SystemDrive 2>$null) -join ' '
+            if ($out -match '0x([0-9a-fA-F]+)') {
+                $flags = [Convert]::ToInt32($Matches[1], 16)
+                return ((($flags -band 1) -eq 1) -and (($flags -band 0x10) -eq 0))
+            }
+            return $true
+        }
+        Revert = {
+            param($Env, $Before)
+            if ($Before -and $null -ne $Before.Flags) {
+                & fsutil.exe repair set $env:SystemDrive ("0x{0:x}" -f [int]$Before.Flags) | Out-Null
+            }
+        }
+    })
+
+    $tweaks.Add(@{
+        Id = 'STR-08'; Name = 'Repair Disabled WinSxS StartComponentCleanup Task'; Category = 'Memory & Storage'; Tier = 'Tier1'; Kind = 'ScheduledTask'; Criticality = 'StorageCritical'
+        Predicate = $null
+        Detect = {
+            param($Env)
+            $t = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) { $Env.Cache.Tasks['\Microsoft\Windows\Servicing\StartComponentCleanup'] } else { Get-ScheduledTask -TaskPath '\Microsoft\Windows\Servicing\' -TaskName 'StartComponentCleanup' -ErrorAction SilentlyContinue }
+            if (-not $t) { return @{ AlreadyOptimal = $true; Before = $null; Reason = 'Task absent' } }
+            $broken = ($t.State -eq 'Disabled')
+            return @{ AlreadyOptimal = (-not $broken); Before = @{ State = [string]$t.State }; Reason = if ($broken) { 'Re-enable StartComponentCleanup to prevent WinSxS bloat' } else { 'StartComponentCleanup active' } }
+        }
+        Apply  = { param($Env, $Before) Enable-ScheduledTask -TaskPath '\Microsoft\Windows\Servicing\' -TaskName 'StartComponentCleanup' -ErrorAction Stop | Out-Null }
+        Verify = {
+            param($Env)
+            $t = Get-ScheduledTask -TaskPath '\Microsoft\Windows\Servicing\' -TaskName 'StartComponentCleanup' -ErrorAction SilentlyContinue
+            return (-not $t -or $t.State -ne 'Disabled')
+        }
+        Revert = { param($Env, $Before) if ($Before -and $Before.State -eq 'Disabled') { Disable-ScheduledTask -TaskPath '\Microsoft\Windows\Servicing\' -TaskName 'StartComponentCleanup' -ErrorAction SilentlyContinue | Out-Null } }
+    })
+
+    $tweaks.Add(@{
+        Id = 'STR-09'; Name = 'Repair Disabled Volume Shadow Copy (VSS/swprv) Services'; Category = 'Memory & Storage'; Tier = 'Tier1'; Kind = 'Service'; Criticality = 'StorageCritical'
+        Predicate = $null
+        Detect = {
+            param($Env)
+            $toFix = @()
+            foreach ($n in @('VSS','swprv')) {
+                $s = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) { $Env.Cache.Services[$n] } else { Get-Service -Name $n -ErrorAction SilentlyContinue }
+                if ($s -and $s.StartType -eq 'Disabled') { $toFix += @{ Name = $n; StartType = [string]$s.StartType } }
+            }
+            return @{ AlreadyOptimal = ($toFix.Count -eq 0); Before = $toFix; Reason = if ($toFix.Count -gt 0) { "Restore $($toFix.Count) disabled VSS service(s) to Manual" } else { 'VSS/swprv healthy' } }
+        }
+        Apply  = { param($Env, $Before) foreach ($s in @($Before)) { Set-Service -Name $s.Name -StartupType Manual -ErrorAction SilentlyContinue } }
+        Verify = {
+            param($Env)
+            foreach ($n in @('VSS','swprv')) {
+                $s = Get-Service -Name $n -ErrorAction SilentlyContinue
+                if ($s -and $s.StartType -eq 'Disabled') { return $false }
+            }
+            return $true
+        }
+        Revert = { param($Env, $Before) foreach ($s in @($Before)) { Set-Service -Name $s.Name -StartupType $s.StartType -ErrorAction SilentlyContinue } }
+    })
+
+    $tweaks.Add(@{
+        Id = 'MNT-03'; Name = 'Safe Delivery Optimization Cache & Stale Crash Dump (>30d) Cleanup'; Category = 'Maintenance'; Tier = 'Tier1'; Kind = 'Custom'; Criticality = 'Standard'
+        Predicate = $null
+        Detect = {
+            param($Env)
+            $cutoff = (Get-Date).AddDays(-30)
+            $doBytes = 0L
+            foreach ($doDir in @(
+                "$env:SystemRoot\SoftwareDistribution\DeliveryOptimization\Cache",
+                "$env:SystemRoot\ServiceProfiles\NetworkService\AppData\Local\Microsoft\Windows\DeliveryOptimization\Cache"
+            )) {
+                if (Test-Path -LiteralPath $doDir) {
+                    $m = Get-ChildItem -LiteralPath $doDir -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum
+                    if ($m -and $m.Sum) { $doBytes += [long]$m.Sum }
+                }
+            }
+            $dumpDirs = @("$env:SystemRoot\Minidump")
+            $userProfile = $env:USERPROFILE
+            if ($Env.InteractiveSid) {
+                $profSnap = Get-WinOptRegSnapshot -Path "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$($Env.InteractiveSid)" -Name 'ProfileImagePath'
+                if ($profSnap.Existed -and $profSnap.Value) { $userProfile = [Environment]::ExpandEnvironmentVariables([string]$profSnap.Value) }
+            }
+            if ($userProfile) { $dumpDirs += (Join-Path $userProfile 'AppData\Local\CrashDumps') }
+            $staleFiles = @()
+            foreach ($d in $dumpDirs) {
+                if (Test-Path -LiteralPath $d) {
+                    $staleFiles += @(Get-ChildItem -LiteralPath $d -Filter '*.dmp' -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -lt $cutoff } | Select-Object -ExpandProperty FullName)
+                }
+            }
+            $memDmp = "$env:SystemRoot\MEMORY.DMP"
+            if (Test-Path -LiteralPath $memDmp) {
+                $fi = Get-Item -LiteralPath $memDmp -ErrorAction SilentlyContinue
+                if ($fi -and $fi.LastWriteTime -lt $cutoff) { $staleFiles += $memDmp }
+            }
+            $needDo = ($doBytes -ge 50MB) -and ($null -ne (Get-Command 'Delete-DeliveryOptimizationCache' -ErrorAction SilentlyContinue))
+            $need = $needDo -or ($staleFiles.Count -gt 0)
+            $doMb = [math]::Round($doBytes / 1MB, 1)
+            return @{
+                AlreadyOptimal = (-not $need)
+                Before         = @{ NeedDo = $needDo; StaleDumps = $staleFiles }
+                Reason         = if ($need) { "Clean DO cache ($doMb MB) & $($staleFiles.Count) stale dump(s) >30d" } else { 'DO cache & crash dumps clean' }
+            }
+        }
+        Apply = {
+            param($Env, $Before)
+            if ($Before.NeedDo -and (Get-Command 'Delete-DeliveryOptimizationCache' -ErrorAction SilentlyContinue)) {
+                try { Delete-DeliveryOptimizationCache -Force -ErrorAction SilentlyContinue | Out-Null } catch {}
+            }
+            foreach ($f in @($Before.StaleDumps)) {
+                if ($f -and (Test-Path -LiteralPath $f)) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+            }
+        }
+        Verify = { return $true }
+        Revert = $null
+    })
+
+    # --- v4.0 Safe Security Hygiene (SEC-02, SEC-04..08) ---
+    $tweaks.Add((New-WinOptRegTweak -Id 'SEC-02' -Name 'Harden Removable Media AutoRun & AutoPlay (CIS L1)' -Category 'Security Hygiene' -Predicate $nonEnterprise -Entries @(
+        @{ Path = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer'; Name = 'NoDriveTypeAutoRun'; Type = 'DWord'; Value = 255 },
+        @{ Path = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer'; Name = 'NoAutorun'; Type = 'DWord'; Value = 1 },
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer'; Name = 'NoAutoplayfornonVolume'; Type = 'DWord'; Value = 1 }
+    )))
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'SEC-04' -Name 'Block WDigest Cleartext Credential Caching' -Category 'Security Hygiene' -Entries @(
+        @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest'; Name = 'UseLogonCredential'; Type = 'DWord'; Value = 0 }
+    )))
+
+    $tweaks.Add(@{
+        Id = 'SEC-05'; Name = 'Disable Inbound SMBv1 Server Protocol'; Category = 'Security Hygiene'; Tier = 'Tier1'; Kind = 'Custom'; Criticality = 'NetworkCritical'
+        Predicate = $null
+        Detect = {
+            param($Env)
+            $cfg = $null
+            if (Get-Command 'Get-SmbServerConfiguration' -ErrorAction SilentlyContinue) {
+                try { $cfg = Get-SmbServerConfiguration -ErrorAction SilentlyContinue } catch {}
+            }
+            if ($null -ne $cfg) {
+                $opt = (-not [bool]$cfg.EnableSMB1Protocol)
+                return @{ AlreadyOptimal = $opt; Before = @{ Mode = 'Cim'; WasEnabled = [bool]$cfg.EnableSMB1Protocol }; Reason = if ($opt) { 'SMBv1 Server already disabled' } else { 'Disable inbound SMBv1 Server' } }
+            }
+            $s = Get-WinOptRegSnapshot -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters' -Name 'SMB1'
+            $bad = ($s.Existed -and $s.Type -eq 'DWord' -and [int]$s.Value -eq 1)
+            return @{ AlreadyOptimal = (-not $bad); Before = @{ Mode = 'Reg'; Snap = $s }; Reason = if ($bad) { 'Disable SMBv1 Server registry key' } else { 'SMBv1 Server disabled/absent' } }
+        }
+        Apply = {
+            param($Env, $Before)
+            if ($Before.Mode -eq 'Cim') {
+                Set-SmbServerConfiguration -EnableSMB1Protocol $false -Force -ErrorAction Stop
+            } else {
+                Set-WinOptRegValue -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters' -Name 'SMB1' -Type 'DWord' -Value 0
+            }
+        }
+        Verify = {
+            param($Env)
+            if (Get-Command 'Get-SmbServerConfiguration' -ErrorAction SilentlyContinue) {
+                try {
+                    $cfg = Get-SmbServerConfiguration -ErrorAction SilentlyContinue
+                    if ($null -ne $cfg) { return (-not [bool]$cfg.EnableSMB1Protocol) }
+                } catch {}
+            }
+            $s = Get-WinOptRegSnapshot -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters' -Name 'SMB1'
+            return (-not $s.Existed -or [int]$s.Value -eq 0)
+        }
+        Revert = {
+            param($Env, $Before)
+            if ($Before.Mode -eq 'Cim' -and $Before.WasEnabled) {
+                Set-SmbServerConfiguration -EnableSMB1Protocol $true -Force -ErrorAction SilentlyContinue
+            } elseif ($Before.Mode -eq 'Reg' -and $Before.Snap) {
+                Restore-WinOptRegSnapshot -Snap $Before.Snap
+            }
+        }
+    })
+
+    $tweaks.Add(@{
+        Id = 'SEC-06'; Name = 'Repair Disabled Mark-of-the-Web (SaveZoneInformation)'; Category = 'Security Hygiene'; Tier = 'Tier1'; Kind = 'Custom'; Criticality = 'Standard'
+        Predicate = $nonEnterprise
+        Detect = {
+            param($Env)
+            $paths = @(
+                (Resolve-WinOptRegPath -Path 'HKCU*\Software\Microsoft\Windows\CurrentVersion\Policies\Attachments' -Env $Env),
+                'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Attachments'
+            )
+            $bad = @()
+            foreach ($p in $paths) {
+                $s = Get-WinOptRegSnapshot -Path $p -Name 'SaveZoneInformation'
+                if ($s.Existed -and $s.Type -eq 'DWord' -and [int]$s.Value -eq 1) { $bad += $s }
+            }
+            return @{ AlreadyOptimal = ($bad.Count -eq 0); Before = $bad; Reason = if ($bad.Count -gt 0) { "Restore Mark-of-the-Web in $($bad.Count) hive(s)" } else { 'Mark-of-the-Web intact' } }
+        }
+        Apply  = { param($Env, $Before) foreach ($s in @($Before)) { Set-WinOptRegValue -Path $s.Path -Name 'SaveZoneInformation' -Type 'DWord' -Value 2 } }
+        Verify = {
+            param($Env)
+            foreach ($p in @(
+                (Resolve-WinOptRegPath -Path 'HKCU*\Software\Microsoft\Windows\CurrentVersion\Policies\Attachments' -Env $Env),
+                'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Attachments'
+            )) {
+                $s = Get-WinOptRegSnapshot -Path $p -Name 'SaveZoneInformation'
+                if ($s.Existed -and $s.Type -eq 'DWord' -and [int]$s.Value -eq 1) { return $false }
+            }
+            return $true
+        }
+        Revert = { param($Env, $Before) foreach ($s in @($Before)) { Restore-WinOptRegSnapshot -Snap $s } }
+    })
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'SEC-07' -Name 'Disable Lock Screen Camera App Launch (Keep Windows Hello)' -Category 'Security Hygiene' -Predicate $nonEnterprise -Entries @(
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Personalization'; Name = 'NoLockScreenCamera'; Type = 'DWord'; Value = 1 }
+    )))
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'SEC-08' -Name 'Deny Background UWP Tasks Access (Non-Locking)' -Category 'Security Hygiene' -Entries @(
+        @{ Path = 'HKCU*\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\userDataTasks'; Name = 'Value'; Type = 'String'; Value = 'Deny' }
+    )))
+
+    # --- v4.0 Efficiency (EFF-01, EFF-03) ---
+    $tweaks.Add((New-WinOptRegTweak -Id 'EFF-01' -Name 'Edge Recommended Sleeping Tabs & Battery Saver Policies' -Category 'Edge Policies' -Entries @(
+        @{ Path = $edgeRec; Name = 'SleepingTabsEnabled'; Type = 'DWord'; Value = 1 },
+        @{ Path = $edgeRec; Name = 'SleepingTabsTimeout'; Type = 'DWord'; Value = 900 },
+        @{ Path = $edgeRec; Name = 'BatterySaverModeAvailability'; Type = 'DWord'; Value = 1 }
+    )))
+
+    $tweaks.Add(@{
+        Id = 'EFF-03'; Name = 'Repair OneDrive Battery Saver Pause Override (Laptop)'; Category = 'Efficiency & Battery'; Tier = 'Tier1'; Kind = 'Custom'; Criticality = 'Standard'
+        Predicate = { param($Env) if ($Env.IsLaptop -and -not $Env.IsEnterpriseManaged) { @{ Eligible = $true; Reason = 'OK' } } else { @{ Eligible = $false; Reason = 'Non-MDM laptops only' } } }
+        Detect = {
+            param($Env)
+            $paths = @(
+                'HKLM:\SOFTWARE\Policies\Microsoft\OneDrive',
+                (Resolve-WinOptRegPath -Path 'HKCU*\Software\Policies\Microsoft\OneDrive' -Env $Env)
+            )
+            $bad = @()
+            foreach ($p in $paths) {
+                $s = Get-WinOptRegSnapshot -Path $p -Name 'DisablePauseOnBatterySaver'
+                if ($s.Existed -and $s.Type -eq 'DWord' -and [int]$s.Value -eq 1) { $bad += $s }
+            }
+            return @{ AlreadyOptimal = ($bad.Count -eq 0); Before = $bad; Reason = if ($bad.Count -gt 0) { 'Restore OneDrive Battery Saver pause' } else { 'OneDrive Battery Saver pause intact' } }
+        }
+        Apply  = { param($Env, $Before) foreach ($s in @($Before)) { Set-WinOptRegValue -Path $s.Path -Name 'DisablePauseOnBatterySaver' -Type 'DWord' -Value 0 } }
+        Verify = {
+            param($Env)
+            foreach ($p in @(
+                'HKLM:\SOFTWARE\Policies\Microsoft\OneDrive',
+                (Resolve-WinOptRegPath -Path 'HKCU*\Software\Policies\Microsoft\OneDrive' -Env $Env)
+            )) {
+                $s = Get-WinOptRegSnapshot -Path $p -Name 'DisablePauseOnBatterySaver'
+                if ($s.Existed -and $s.Type -eq 'DWord' -and [int]$s.Value -eq 1) { return $false }
+            }
+            return $true
+        }
+        Revert = { param($Env, $Before) foreach ($s in @($Before)) { Restore-WinOptRegSnapshot -Snap $s } }
     })
 
     return $tweaks.ToArray()
@@ -3334,12 +3980,21 @@ function Get-WinOptTier2Tweaks {
         @{ Path = 'HKCU*\System\GameConfigStore'; Name = 'GameDVR_DXGIHonorFSEWindowsCompatible'; Type = 'DWord'; Value = 0 }
     )))
 
-    # OPT-30 (v3.0): Temp-Only Storage Sense (never touches Recycle Bin "08" or Downloads "32")
-    $tweaks.Add((New-WinOptRegTweak -Id 'OPT-30' -Name 'Enable Temp-Only Storage Sense (7-Day Temp Auto-Clean)' -Category 'Opt-In' -Tier 'Tier2B' -Entries @(
-        @{ Path = 'HKCU*\Software\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy'; Name = '01'; Type = 'DWord'; Value = 1 },
-        @{ Path = 'HKCU*\Software\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy'; Name = '04'; Type = 'DWord'; Value = 1 },
-        @{ Path = 'HKCU*\Software\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy'; Name = '2048'; Type = 'DWord'; Value = 7 }
-    )))
+    # OPT-30 (v3.0/v4.0): Temp-Only Storage Sense (never touches Recycle Bin "08" or Downloads "32"; respects AllowStorageSenseGlobal=0)
+    $tweaks.Add((New-WinOptRegTweak -Id 'OPT-30' -Name 'Enable Temp-Only Storage Sense (7-Day Temp Auto-Clean)' -Category 'Opt-In' -Tier 'Tier2B' `
+        -Predicate {
+            param($Env)
+            $pol = Get-WinOptRegSnapshot -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\StorageSense' -Name 'AllowStorageSenseGlobal'
+            if ($pol.Existed -and $pol.Type -eq 'DWord' -and [int]$pol.Value -eq 0) {
+                return @{ Eligible = $false; Reason = 'Disabled by StorageSense policy (AllowStorageSenseGlobal=0)' }
+            }
+            return @{ Eligible = $true; Reason = 'OK' }
+        } `
+        -Entries @(
+            @{ Path = 'HKCU*\Software\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy'; Name = '01'; Type = 'DWord'; Value = 1 },
+            @{ Path = 'HKCU*\Software\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy'; Name = '04'; Type = 'DWord'; Value = 1 },
+            @{ Path = 'HKCU*\Software\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy'; Name = '2048'; Type = 'DWord'; Value = 7 }
+        )))
 
     # OPT-31 (Demoted from HW-09): Disable Wake Timers (AC Desktop)
     $tweaks.Add((New-WinOptPowerTweak -Id 'OPT-31' -Name 'Disable All Wake Timers on AC (Desktop Opt-In)' -Category 'Opt-In' -Tier 'Tier2B' `
@@ -3366,70 +4021,807 @@ function Get-WinOptTier2Tweaks {
         Revert = { param($Env, $Before) foreach ($n in $Before) { Enable-NetAdapterUro -Name $n -ErrorAction SilentlyContinue } }
     })
 
-    # OPT-DC FIXED: Full snapshot/verify/revert for ALL keys + Hybrid PERFEPP1 + S0ix DC Disconnected Standby (stops hot-bag drain!)
+    # =========================================================================
+    # v4.0 TIER 2A: GATED PRIVACY, AUTO-DoH, LAPTOP DC-BATTERY SUITE & STORAGE
+    # (Legacy OPT-DC retired here; core DC tuning is now automatic Tier 2A,
+    #  extended DC battery tweaks live in OPT-EFF-01/02/04, and legacy v3.1.0
+    #  OPT-DC baseline revert is preserved in 03-Rollback.ps1.)
+    # =========================================================================
+    $nonEnterprise2 = { param($Env) if ($Env.IsEnterpriseManaged) { @{ Eligible = $false; Reason = 'Skipped on Domain/MDM' } } else { @{ Eligible = $true; Reason = 'OK' } } }
+    $laptopBareMetal = { param($Env) if ($Env.IsLaptop -and $Env.IsBareMetalX64) { @{ Eligible = $true; Reason = 'OK' } } else { @{ Eligible = $false; Reason = 'Bare-metal laptops only' } } }
+
+    # --- v4.0 Tier 2A Vendor/App Privacy (PRV-2A-01..05) ---
     $tweaks.Add(@{
-        Id = 'OPT-DC'; Name = 'Dual AC/DC Laptop Profile (AC Perf + DC Battery + Disconnected Standby)'; Category = 'Opt-In'; Tier = 'Tier2B'; Kind = 'PowerCfg'; Criticality = 'Standard'
+        Id = 'PRV-2A-01'; Name = 'Disable AMD User Experience Program (Preserve External Events)'; Category = 'Privacy & AI'; Tier = 'Tier2A'; Kind = 'Custom'; Criticality = 'Standard'
         Predicate = {
             param($Env)
-            if (-not $Env.IsLaptop -or -not $Env.IsBareMetalX64) { return @{ Eligible = $false; Reason = 'Bare-metal laptops only' } }
-            return @{ Eligible = $true; Reason = 'OK' }
+            $hasAmd = $Env.IsAmdCpu -or $Env.HasDiscreteAmd -or (Test-Path 'HKLM:\SOFTWARE\AMD\CN')
+            if ($hasAmd) { @{ Eligible = $true; Reason = 'OK' } } else { @{ Eligible = $false; Reason = 'No AMD hardware/driver detected' } }
         }
+        Detect = {
+            param($Env)
+            $svcs = @()
+            foreach ($sn in @('AUEPLauncher','AUEPDU')) {
+                $s = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) { $Env.Cache.Services[$sn] } else { Get-Service -Name $sn -ErrorAction SilentlyContinue }
+                if ($s -and $s.StartType -ne 'Disabled') { $svcs += @{ Name = $sn; StartType = [string]$s.StartType } }
+            }
+            $tasks = @()
+            foreach ($tn in @('StartAUEP','AUEP')) {
+                $t = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) { $Env.Cache.Tasks["\$tn"] } else { Get-ScheduledTask -TaskPath '\' -TaskName $tn -ErrorAction SilentlyContinue }
+                if ($t -and $t.State -ne 'Disabled') { $tasks += @{ Path = $t.TaskPath; Name = $t.TaskName } }
+            }
+            $regSnap = $null
+            if (Test-Path 'HKLM:\SOFTWARE\AMD\CN') {
+                $rs = Get-WinOptRegSnapshot -Path 'HKLM:\SOFTWARE\AMD\CN' -Name 'AUEP'
+                if ($rs.Existed -and (($rs.Type -eq 'DWord' -and [int]$rs.Value -ne 0) -or ($rs.Type -eq 'String' -and [string]$rs.Value -ne '0'))) {
+                    $regSnap = $rs
+                }
+            }
+            $opt = ($svcs.Count -eq 0 -and $tasks.Count -eq 0 -and $null -eq $regSnap)
+            return @{ AlreadyOptimal = $opt; Before = @{ Svcs = $svcs; Tasks = $tasks; Reg = $regSnap }; Reason = if ($opt) { 'AMD AUEP already disabled/absent' } else { 'Disable AMD AUEP telemetry' } }
+        }
+        Apply = {
+            param($Env, $Before)
+            foreach ($s in @($Before.Svcs)) { Stop-Service -Name $s.Name -Force -ErrorAction SilentlyContinue; Set-Service -Name $s.Name -StartupType Disabled -ErrorAction SilentlyContinue }
+            foreach ($t in @($Before.Tasks)) { Disable-ScheduledTask -TaskPath $t.Path -TaskName $t.Name -ErrorAction SilentlyContinue | Out-Null }
+            if ($Before.Reg) {
+                $v = if ($Before.Reg.Type -eq 'String') { '0' } else { 0 }
+                Set-WinOptRegValue -Path $Before.Reg.Path -Name $Before.Reg.Name -Type $Before.Reg.Type -Value $v
+            }
+        }
+        Verify = {
+            param($Env)
+            foreach ($sn in @('AUEPLauncher','AUEPDU')) {
+                $s = Get-Service -Name $sn -ErrorAction SilentlyContinue
+                if ($s -and $s.StartType -ne 'Disabled') { return $false }
+            }
+            return $true
+        }
+        Revert = {
+            param($Env, $Before)
+            foreach ($s in @($Before.Svcs)) { Set-Service -Name $s.Name -StartupType $s.StartType -ErrorAction SilentlyContinue }
+            foreach ($t in @($Before.Tasks)) { Enable-ScheduledTask -TaskPath $t.Path -TaskName $t.Name -ErrorAction SilentlyContinue | Out-Null }
+            if ($Before.Reg) { Restore-WinOptRegSnapshot -Snap $Before.Reg }
+        }
+    })
+
+    $tweaks.Add(@{
+        Id = 'PRV-2A-02'; Name = 'Disable Intel Telemetry & SURQC Agents (if Installed)'; Category = 'Privacy & AI'; Tier = 'Tier2A'; Kind = 'Custom'; Criticality = 'Standard'
+        Predicate = $null
+        Detect = {
+            param($Env)
+            $svcs = @()
+            foreach ($sn in @('IntelSoftwareAssetManagerService','esrv_svc_queen','USER_ESRV_SVC_QUEEN','IntelTelemetryServer')) {
+                $s = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) { $Env.Cache.Services[$sn] } else { Get-Service -Name $sn -ErrorAction SilentlyContinue }
+                if ($s -and $s.StartType -ne 'Disabled') { $svcs += @{ Name = $sn; StartType = [string]$s.StartType } }
+            }
+            $tasks = @()
+            $allTasks = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) { $Env.Cache.Tasks.Values } else { Get-ScheduledTask -ErrorAction SilentlyContinue }
+            foreach ($t in @($allTasks)) {
+                if ($t -and $t.TaskName -like 'IntelSURQC*' -and $t.State -ne 'Disabled') {
+                    $tasks += @{ Path = $t.TaskPath; Name = $t.TaskName }
+                }
+            }
+            $opt = ($svcs.Count -eq 0 -and $tasks.Count -eq 0)
+            return @{ AlreadyOptimal = $opt; Before = @{ Svcs = $svcs; Tasks = $tasks }; Reason = if ($opt) { 'No active Intel telemetry agents' } else { "Disable $($svcs.Count) Intel service(s) & $($tasks.Count) SURQC task(s)" } }
+        }
+        Apply = {
+            param($Env, $Before)
+            foreach ($s in @($Before.Svcs)) { Stop-Service -Name $s.Name -Force -ErrorAction SilentlyContinue; Set-Service -Name $s.Name -StartupType Disabled -ErrorAction SilentlyContinue }
+            foreach ($t in @($Before.Tasks)) { Disable-ScheduledTask -TaskPath $t.Path -TaskName $t.Name -ErrorAction SilentlyContinue | Out-Null }
+        }
+        Verify = {
+            param($Env)
+            foreach ($sn in @('IntelSoftwareAssetManagerService','esrv_svc_queen','USER_ESRV_SVC_QUEEN','IntelTelemetryServer')) {
+                $s = Get-Service -Name $sn -ErrorAction SilentlyContinue
+                if ($s -and $s.StartType -ne 'Disabled') { return $false }
+            }
+            return $true
+        }
+        Revert = {
+            param($Env, $Before)
+            foreach ($s in @($Before.Svcs)) { Set-Service -Name $s.Name -StartupType $s.StartType -ErrorAction SilentlyContinue }
+            foreach ($t in @($Before.Tasks)) { Enable-ScheduledTask -TaskPath $t.Path -TaskName $t.Name -ErrorAction SilentlyContinue | Out-Null }
+        }
+    })
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'PRV-2A-03' -Name 'Disable NVIDIA Control Panel Telemetry Opt-In' -Category 'Privacy & AI' -Tier 'Tier2A' `
+        -Predicate {
+            param($Env)
+            if (-not $Env.HasNvidia) { return @{ Eligible = $false; Reason = 'No NVIDIA GPU detected' } }
+            $nvPath = Resolve-WinOptRegPath -Path 'HKCU*\Software\NVIDIA Corporation\NvControlPanel2\Client' -Env $Env
+            if (Test-Path $nvPath) { return @{ Eligible = $true; Reason = 'OK' } }
+            return @{ Eligible = $false; Reason = 'NvControlPanel2 key absent' }
+        } `
+        -Entries @(
+            @{ Path = 'HKCU*\Software\NVIDIA Corporation\NvControlPanel2\Client'; Name = 'OptInOrOutPreference'; Type = 'DWord'; Value = 0 }
+        )))
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'PRV-2A-04' -Name 'Minimize Microsoft Office / 365 Telemetry (Preserve Cloud)' -Category 'Privacy & AI' -Tier 'Tier2A' `
+        -Predicate {
+            param($Env)
+            if ($Env.IsEnterpriseManaged) { return @{ Eligible = $false; Reason = 'Skipped on Domain/MDM' } }
+            $oPath = Resolve-WinOptRegPath -Path 'HKCU*\Software\Microsoft\Office\16.0' -Env $Env
+            if ((Test-Path $oPath) -or (Test-Path 'HKLM:\SOFTWARE\Microsoft\Office\16.0')) { return @{ Eligible = $true; Reason = 'OK' } }
+            return @{ Eligible = $false; Reason = 'Microsoft Office 16.0 not installed' }
+        } `
+        -Entries @(
+            @{ Path = 'HKCU*\Software\Policies\Microsoft\office\16.0\common\privacy'; Name = 'DiagnosticData'; Type = 'DWord'; Value = 1 },
+            @{ Path = 'HKCU*\Software\Policies\Microsoft\office\16.0\osm'; Name = 'EnableLogging'; Type = 'DWord'; Value = 0 },
+            @{ Path = 'HKCU*\Software\Policies\Microsoft\office\16.0\osm'; Name = 'EnableUpload'; Type = 'DWord'; Value = 0 },
+            @{ Path = 'HKCU*\Software\Microsoft\Office\Common\ClientTelemetry'; Name = 'SendTelemetry'; Type = 'DWord'; Value = 3 },
+            @{ Path = 'HKCU*\Software\Microsoft\Office\16.0\Common'; Name = 'QMEnable'; Type = 'DWord'; Value = 0 },
+            @{ Path = 'HKCU*\Software\Microsoft\Office\16.0\Common'; Name = 'SendCustomerData'; Type = 'DWord'; Value = 0 }
+        )))
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'PRV-2A-05' -Name 'Opt Out of .NET / PowerShell / CLI Telemetry Env Vars' -Category 'Privacy & AI' -Tier 'Tier2A' `
+        -Predicate {
+            param($Env)
+            $hasDev = ($null -ne (Get-Command 'dotnet' -ErrorAction SilentlyContinue)) -or ($null -ne (Get-Command 'pwsh' -ErrorAction SilentlyContinue))
+            if ($hasDev) { @{ Eligible = $true; Reason = 'OK' } } else { @{ Eligible = $false; Reason = 'Neither dotnet nor pwsh detected' } }
+        } `
+        -Entries @(
+            @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'; Name = 'DOTNET_CLI_TELEMETRY_OPTOUT'; Type = 'String'; Value = '1' },
+            @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'; Name = 'POWERSHELL_TELEMETRY_OPTOUT'; Type = 'String'; Value = '1' },
+            @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'; Name = 'DO_NOT_TRACK'; Type = 'String'; Value = '1' }
+        )))
+
+    # --- v4.0 Tier 2A Auto DNS-over-HTTPS (NET-DOH-01) ---
+    $tweaks.Add(@{
+        Id = 'NET-DOH-01'; Name = 'Enable Automatic DNS-over-HTTPS (Allow Fallback, DoH-Capable DNS Only)'; Category = 'Network'; Tier = 'Tier2A'; Kind = 'Custom'; Criticality = 'NetworkCritical'
+        Predicate = {
+            param($Env)
+            if (-not $Env.IsWin11 -or $Env.IsEnterpriseManaged) { return @{ Eligible = $false; Reason = 'Win11 non-MDM only' } }
+            if (-not (Get-Command 'Get-DnsClientDohServerAddress' -ErrorAction SilentlyContinue)) { return @{ Eligible = $false; Reason = 'DoH cmdlet unavailable' } }
+            try {
+                $dohSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+                foreach ($d in @(Get-DnsClientDohServerAddress -ErrorAction SilentlyContinue)) {
+                    if ($d -and $d.ServerAddress) { [void]$dohSet.Add([string]$d.ServerAddress) }
+                }
+                $nics = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) { $Env.Cache.UpNics } else { @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' }) }
+                foreach ($n in @($nics)) {
+                    $dnsList = @(Get-DnsClientServerAddress -InterfaceIndex $n.ifIndex -ErrorAction SilentlyContinue | ForEach-Object { $_.ServerAddresses })
+                    foreach ($ip in $dnsList) {
+                        if ($ip -and $dohSet.Contains([string]$ip)) { return @{ Eligible = $true; Reason = 'OK' } }
+                    }
+                }
+            } catch {}
+            return @{ Eligible = $false; Reason = 'Active DNS is not in Windows DoH template list' }
+        }
+        Detect = {
+            param($Env)
+            $p1 = 'HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters'
+            $p2 = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient'
+            $s1 = Get-WinOptRegSnapshot -Path $p1 -Name 'EnableAutoDoh'
+            $s2 = Get-WinOptRegSnapshot -Path $p2 -Name 'DoHPolicy'
+            $ok1 = ($s1.Existed -and $s1.Type -eq 'DWord' -and [int]$s1.Value -eq 2)
+            # Never downgrade DoHPolicy == 3 (Require DoH)
+            $ok2 = ($s2.Existed -and $s2.Type -eq 'DWord' -and [int]$s2.Value -in @(2, 3))
+            $setPol = -not ($s2.Existed -and $s2.Type -eq 'DWord' -and [int]$s2.Value -eq 3)
+            return @{
+                AlreadyOptimal = ($ok1 -and $ok2)
+                Before         = @{ AutoDoh = $s1; DoHPolicy = $s2; SetPolicy = $setPol }
+                Reason         = if ($ok1 -and $ok2) { 'Auto DoH already enabled' } else { 'Enable EnableAutoDoh=2 + DoHPolicy=2 (fallback safe)' }
+            }
+        }
+        Apply = {
+            param($Env, $Before)
+            Set-WinOptRegValue -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters' -Name 'EnableAutoDoh' -Type 'DWord' -Value 2
+            if ($Before.SetPolicy) {
+                Set-WinOptRegValue -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient' -Name 'DoHPolicy' -Type 'DWord' -Value 2
+            }
+        }
+        Verify = {
+            param($Env)
+            $s1 = Get-WinOptRegSnapshot -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters' -Name 'EnableAutoDoh'
+            $s2 = Get-WinOptRegSnapshot -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient' -Name 'DoHPolicy'
+            return (($s1.Existed -and [int]$s1.Value -eq 2) -and ($s2.Existed -and [int]$s2.Value -in @(2, 3)))
+        }
+        Revert = {
+            param($Env, $Before)
+            Restore-WinOptRegSnapshot -Snap $Before.AutoDoh
+            if ($Before.SetPolicy) { Restore-WinOptRegSnapshot -Snap $Before.DoHPolicy }
+        }
+    })
+
+    # --- v4.0 Tier 2A Laptop DC-Battery Auto-Suite (0% AC Impact) ---
+    $tweaks.Add((New-WinOptPowerTweak -Id 'EFF-DC-01' -Name 'S0ix Disconnected Standby on Battery (Stop Hot-Bag Drain)' -Category 'Efficiency & Battery' -Tier 'Tier2A' `
+        -SubgroupGuid 'fea3413e-7e05-4911-9a71-700331f1c294' -SettingGuid 'f15576e8-98b7-4186-b944-eafa664402d9' `
+        -TargetValue 0 -ApplyAc $false -ApplyDc $true `
+        -Predicate { param($Env) if ($Env.IsLaptop -and $Env.IsBareMetalX64 -and $Env.IsS0ix -and -not $Env.IsEnterpriseManaged) { @{ Eligible = $true; Reason = 'OK' } } else { @{ Eligible = $false; Reason = 'Non-MDM S0ix laptops only' } } }))
+
+    $tweaks.Add(@{
+        Id = 'EFF-DC-02'; Name = 'DC Battery Processor Boost = Efficient Aggressive (0% AC Impact)'; Category = 'Efficiency & Battery'; Tier = 'Tier2A'; Kind = 'PowerCfg'; Criticality = 'Standard'
+        Predicate = $laptopBareMetal
+        Detect = {
+            param($Env)
+            if ([string]::IsNullOrEmpty($Env.ActivePlanGuid)) { return @{ AlreadyOptimal = $false; SkipStatus = 'SKIPPED_ERROR'; SkipReason = 'No active power plan'; Before = $null } }
+            $dc = [WinOptNative]::ReadPowerValueIndex([Guid]$Env.ActivePlanGuid, [Guid]'54533251-82be-4824-96c1-47b60b740d00', [Guid]'be337238-0d82-4146-a960-4f3749d470c7', $false)
+            if ($dc -lt 0) { return @{ AlreadyOptimal = $false; SkipStatus = 'SKIPPED_HARDWARE_UNSUPPORTED'; SkipReason = 'PERFBOOSTMODE not exposed'; Before = $null } }
+            # Accept 0 (Disabled / OPT-EFF-01), 3 (Efficient Enabled), or 4 (Efficient Aggressive)
+            $opt = ($dc -in @(0, 3, 4))
+            return @{ AlreadyOptimal = $opt; Before = @{ Plan = $Env.ActivePlanGuid; Dc = $dc }; Reason = if ($opt) { "DC boost already efficient ($dc)" } else { "Set DC PERFBOOSTMODE=4 (was $dc)" } }
+        }
+        Apply = {
+            param($Env, $Before)
+            & powercfg.exe /setdcvalueindex $Before.Plan '54533251-82be-4824-96c1-47b60b740d00' 'be337238-0d82-4146-a960-4f3749d470c7' 4 | Out-Null
+            & powercfg.exe /setactive $Before.Plan | Out-Null
+        }
+        Verify = {
+            param($Env)
+            $dc = [WinOptNative]::ReadPowerValueIndex([Guid]$Env.ActivePlanGuid, [Guid]'54533251-82be-4824-96c1-47b60b740d00', [Guid]'be337238-0d82-4146-a960-4f3749d470c7', $false)
+            return ($dc -in @(0, 3, 4))
+        }
+        Revert = {
+            param($Env, $Before)
+            if ($Before -and $Before.Dc -ge 0) {
+                & powercfg.exe /setdcvalueindex $Before.Plan '54533251-82be-4824-96c1-47b60b740d00' 'be337238-0d82-4146-a960-4f3749d470c7' ([uint32]$Before.Dc) | Out-Null
+                & powercfg.exe /setactive $Before.Plan | Out-Null
+            }
+        }
+    })
+
+    $tweaks.Add(@{
+        Id = 'EFF-DC-03'; Name = 'Topology-Aware DC Battery Energy Performance Preference (EPP=70)'; Category = 'Efficiency & Battery'; Tier = 'Tier2A'; Kind = 'PowerCfg'; Criticality = 'Standard'
+        Predicate = $laptopBareMetal
         Detect = {
             param($Env)
             if ([string]::IsNullOrEmpty($Env.ActivePlanGuid)) { return @{ AlreadyOptimal = $false; SkipStatus = 'SKIPPED_ERROR'; SkipReason = 'No active power plan'; Before = $null } }
             $plan = [Guid]$Env.ActivePlanGuid
-            $subP = [Guid]'54533251-82be-4824-96c1-47b60b740d00'
-            $subW = [Guid]'19cbb8fa-5279-450e-9fac-8a3d5fedd0c1'
-            $subE = [Guid]'501a4d13-42af-4429-9fd1-a8218c268e20'
-            $subS = [Guid]'f15576e8-98b7-4186-b944-eafa664402d9'
-            $before = @{
-                Plan    = $Env.ActivePlanGuid
-                AcEpp   = [WinOptNative]::ReadPowerValueIndex($plan, $subP, [Guid]'36687f9e-e3a5-4dbf-b1dc-15eb381c6863', $true)
-                DcEpp   = [WinOptNative]::ReadPowerValueIndex($plan, $subP, [Guid]'36687f9e-e3a5-4dbf-b1dc-15eb381c6863', $false)
-                AcEpp1  = [WinOptNative]::ReadPowerValueIndex($plan, $subP, [Guid]'36687f9e-e3a5-4dbf-b1dc-15eb381c6864', $true)
-                DcEpp1  = [WinOptNative]::ReadPowerValueIndex($plan, $subP, [Guid]'36687f9e-e3a5-4dbf-b1dc-15eb381c6864', $false)
-                DcWifi  = [WinOptNative]::ReadPowerValueIndex($plan, $subW, [Guid]'12bbebe6-58d6-4636-95bb-3217ef867c1a', $false)
-                DcAspm  = [WinOptNative]::ReadPowerValueIndex($plan, $subE, [Guid]'ee12f906-d277-404b-b6da-e5fa1a576df5', $false)
-                DcNetSb = if ($Env.IsS0ix -and -not $Env.IsEnterpriseManaged) { [WinOptNative]::ReadPowerValueIndex($plan, [Guid]'fea3413e-7e05-4911-9a71-700331f1c294', $subS, $false) } else { -1 }
+            $sub = [Guid]'54533251-82be-4824-96c1-47b60b740d00'
+            $cands = @('36687f9e-e3a5-4dbf-b1dc-15eb381c6863')
+            if ($Env.IsHybridCpu) { $cands += '36687f9e-e3a5-4dbf-b1dc-15eb381c6864' }
+            if ($Env.EfficiencyClassCount -ge 3) { $cands += '36687f9e-e3a5-4dbf-b1dc-15eb381c6865' }
+            $items = @()
+            $allOk = $true
+            foreach ($g in $cands) {
+                $val = [WinOptNative]::ReadPowerValueIndex($plan, $sub, [Guid]$g, $false)
+                if ($val -ge 0) {
+                    $items += @{ Guid = $g; Dc = $val }
+                    if ($val -lt 70) { $allOk = $false }
+                }
             }
-            $opt = ($before.AcEpp -eq 10 -and $before.DcEpp -eq 70 -and $before.DcWifi -eq 2 -and $before.DcAspm -eq 2)
-            return @{ AlreadyOptimal = $opt; Before = $before; Reason = 'Apply Dual AC/DC laptop profile + S0ix Disconnected Standby' }
+            if ($items.Count -eq 0) { return @{ AlreadyOptimal = $false; SkipStatus = 'SKIPPED_HARDWARE_UNSUPPORTED'; SkipReason = 'PERFEPP GUIDs not exposed'; Before = $null } }
+            return @{ AlreadyOptimal = $allOk; Before = @{ Plan = $Env.ActivePlanGuid; Items = $items }; Reason = if ($allOk) { 'DC EPP already >=70' } else { "Set $($items.Count) DC EPP tier(s) to 70" } }
         }
         Apply = {
             param($Env, $Before)
-            $p = $Before.Plan
-            & powercfg.exe /setacvalueindex $p '54533251-82be-4824-96c1-47b60b740d00' '36687f9e-e3a5-4dbf-b1dc-15eb381c6863' 10 | Out-Null
-            & powercfg.exe /setdcvalueindex $p '54533251-82be-4824-96c1-47b60b740d00' '36687f9e-e3a5-4dbf-b1dc-15eb381c6863' 70 | Out-Null
-            if ($Env.IsHybridCpu -and $Before.AcEpp1 -ge 0) {
-                & powercfg.exe /setacvalueindex $p '54533251-82be-4824-96c1-47b60b740d00' '36687f9e-e3a5-4dbf-b1dc-15eb381c6864' 10 | Out-Null
-                & powercfg.exe /setdcvalueindex $p '54533251-82be-4824-96c1-47b60b740d00' '36687f9e-e3a5-4dbf-b1dc-15eb381c6864' 70 | Out-Null
+            foreach ($it in @($Before.Items)) {
+                if ([int]$it.Dc -lt 70) {
+                    & powercfg.exe /setdcvalueindex $Before.Plan '54533251-82be-4824-96c1-47b60b740d00' $it.Guid 70 | Out-Null
+                }
             }
-            & powercfg.exe /setdcvalueindex $p '19cbb8fa-5279-450e-9fac-8a3d5fedd0c1' '12bbebe6-58d6-4636-95bb-3217ef867c1a' 2 | Out-Null
-            & powercfg.exe /setdcvalueindex $p '501a4d13-42af-4429-9fd1-a8218c268e20' 'ee12f906-d277-404b-b6da-e5fa1a576df5' 2 | Out-Null
-            if ($Before.DcNetSb -ge 0) {
-                & powercfg.exe /setdcvalueindex $p 'fea3413e-7e05-4911-9a71-700331f1c294' 'f15576e8-98b7-4186-b944-eafa664402d9' 0 | Out-Null
-            }
-            & powercfg.exe /setactive $p | Out-Null
+            & powercfg.exe /setactive $Before.Plan | Out-Null
         }
         Verify = {
             param($Env)
             $plan = [Guid]$Env.ActivePlanGuid
-            $acEpp = [WinOptNative]::ReadPowerValueIndex($plan, [Guid]'54533251-82be-4824-96c1-47b60b740d00', [Guid]'36687f9e-e3a5-4dbf-b1dc-15eb381c6863', $true)
-            $dcEpp = [WinOptNative]::ReadPowerValueIndex($plan, [Guid]'54533251-82be-4824-96c1-47b60b740d00', [Guid]'36687f9e-e3a5-4dbf-b1dc-15eb381c6863', $false)
-            return ($acEpp -eq 10 -and $dcEpp -eq 70)
+            $sub = [Guid]'54533251-82be-4824-96c1-47b60b740d00'
+            $cands = @('36687f9e-e3a5-4dbf-b1dc-15eb381c6863')
+            if ($Env.IsHybridCpu) { $cands += '36687f9e-e3a5-4dbf-b1dc-15eb381c6864' }
+            if ($Env.EfficiencyClassCount -ge 3) { $cands += '36687f9e-e3a5-4dbf-b1dc-15eb381c6865' }
+            foreach ($g in $cands) {
+                $v = [WinOptNative]::ReadPowerValueIndex($plan, $sub, [Guid]$g, $false)
+                if ($v -ge 0 -and $v -lt 70) { return $false }
+            }
+            return $true
         }
         Revert = {
             param($Env, $Before)
-            $p = $Before.Plan
-            if ($Before.AcEpp -ge 0)   { & powercfg.exe /setacvalueindex $p '54533251-82be-4824-96c1-47b60b740d00' '36687f9e-e3a5-4dbf-b1dc-15eb381c6863' ([uint32]$Before.AcEpp) | Out-Null }
-            if ($Before.DcEpp -ge 0)   { & powercfg.exe /setdcvalueindex $p '54533251-82be-4824-96c1-47b60b740d00' '36687f9e-e3a5-4dbf-b1dc-15eb381c6863' ([uint32]$Before.DcEpp) | Out-Null }
-            if ($Before.AcEpp1 -ge 0)  { & powercfg.exe /setacvalueindex $p '54533251-82be-4824-96c1-47b60b740d00' '36687f9e-e3a5-4dbf-b1dc-15eb381c6864' ([uint32]$Before.AcEpp1) | Out-Null }
-            if ($Before.DcEpp1 -ge 0)  { & powercfg.exe /setdcvalueindex $p '54533251-82be-4824-96c1-47b60b740d00' '36687f9e-e3a5-4dbf-b1dc-15eb381c6864' ([uint32]$Before.DcEpp1) | Out-Null }
-            if ($Before.DcWifi -ge 0)  { & powercfg.exe /setdcvalueindex $p '19cbb8fa-5279-450e-9fac-8a3d5fedd0c1' '12bbebe6-58d6-4636-95bb-3217ef867c1a' ([uint32]$Before.DcWifi) | Out-Null }
-            if ($Before.DcAspm -ge 0)  { & powercfg.exe /setdcvalueindex $p '501a4d13-42af-4429-9fd1-a8218c268e20' 'ee12f906-d277-404b-b6da-e5fa1a576df5' ([uint32]$Before.DcAspm) | Out-Null }
-            if ($Before.DcNetSb -ge 0) { & powercfg.exe /setdcvalueindex $p 'fea3413e-7e05-4911-9a71-700331f1c294' 'f15576e8-98b7-4186-b944-eafa664402d9' ([uint32]$Before.DcNetSb) | Out-Null }
-            & powercfg.exe /setactive $p | Out-Null
+            if ($Before -and $Before.Plan) {
+                foreach ($it in @($Before.Items)) {
+                    if ([int]$it.Dc -ge 0) {
+                        & powercfg.exe /setdcvalueindex $Before.Plan '54533251-82be-4824-96c1-47b60b740d00' $it.Guid ([uint32]$it.Dc) | Out-Null
+                    }
+                }
+                & powercfg.exe /setactive $Before.Plan | Out-Null
+            }
         }
+    })
+
+    $tweaks.Add((New-WinOptPowerTweak -Id 'EFF-DC-04' -Name 'DC Battery PCIe ASPM = Maximum Power Savings' -Category 'Efficiency & Battery' -Tier 'Tier2A' `
+        -SubgroupGuid '501a4d13-42af-4429-9fd1-a8218c268e20' -SettingGuid 'ee12f906-d277-404b-b6da-e5fa1a576df5' `
+        -TargetValue 2 -ApplyAc $false -ApplyDc $true -Predicate $laptopBareMetal))
+
+    $tweaks.Add(@{
+        Id = 'EFF-DC-05'; Name = 'DC Battery Wi-Fi Power Saving = Medium (0% AC Impact)'; Category = 'Efficiency & Battery'; Tier = 'Tier2A'; Kind = 'PowerCfg'; Criticality = 'Standard'
+        Predicate = $laptopBareMetal
+        Detect = {
+            param($Env)
+            if ([string]::IsNullOrEmpty($Env.ActivePlanGuid)) { return @{ AlreadyOptimal = $false; SkipStatus = 'SKIPPED_ERROR'; SkipReason = 'No active power plan'; Before = $null } }
+            $dc = [WinOptNative]::ReadPowerValueIndex([Guid]$Env.ActivePlanGuid, [Guid]'19cbb8fa-5279-450e-9fac-8a3d5fedd0c1', [Guid]'12bbebe6-58d6-4636-95bb-3217ef867c1a', $false)
+            if ($dc -lt 0) { return @{ AlreadyOptimal = $false; SkipStatus = 'SKIPPED_HARDWARE_UNSUPPORTED'; SkipReason = 'Wi-Fi power setting not exposed'; Before = $null } }
+            # Accept >= 2 so OPT-EFF-03 (3) never drifts
+            return @{ AlreadyOptimal = ($dc -ge 2); Before = @{ Plan = $Env.ActivePlanGuid; Dc = $dc }; Reason = if ($dc -ge 2) { "DC Wi-Fi power saving already >=2 ($dc)" } else { "Set DC Wi-Fi power saving=2 (was $dc)" } }
+        }
+        Apply = {
+            param($Env, $Before)
+            & powercfg.exe /setdcvalueindex $Before.Plan '19cbb8fa-5279-450e-9fac-8a3d5fedd0c1' '12bbebe6-58d6-4636-95bb-3217ef867c1a' 2 | Out-Null
+            & powercfg.exe /setactive $Before.Plan | Out-Null
+        }
+        Verify = {
+            param($Env)
+            $dc = [WinOptNative]::ReadPowerValueIndex([Guid]$Env.ActivePlanGuid, [Guid]'19cbb8fa-5279-450e-9fac-8a3d5fedd0c1', [Guid]'12bbebe6-58d6-4636-95bb-3217ef867c1a', $false)
+            return ($dc -ge 2)
+        }
+        Revert = {
+            param($Env, $Before)
+            if ($Before -and $Before.Dc -ge 0) {
+                & powercfg.exe /setdcvalueindex $Before.Plan '19cbb8fa-5279-450e-9fac-8a3d5fedd0c1' '12bbebe6-58d6-4636-95bb-3217ef867c1a' ([uint32]$Before.Dc) | Out-Null
+                & powercfg.exe /setactive $Before.Plan | Out-Null
+            }
+        }
+    })
+
+    $tweaks.Add(@{
+        Id = 'EFF-DC-07'; Name = 'DC Battery Energy Saver Auto-Threshold = 30%'; Category = 'Efficiency & Battery'; Tier = 'Tier2A'; Kind = 'PowerCfg'; Criticality = 'Standard'
+        Predicate = $laptopBareMetal
+        Detect = {
+            param($Env)
+            if ([string]::IsNullOrEmpty($Env.ActivePlanGuid)) { return @{ AlreadyOptimal = $false; SkipStatus = 'SKIPPED_ERROR'; SkipReason = 'No active power plan'; Before = $null } }
+            $dc = [WinOptNative]::ReadPowerValueIndex([Guid]$Env.ActivePlanGuid, [Guid]'de830923-a562-41af-a086-e3a2c6bad2da', [Guid]'e69653ca-cf7f-4f05-aa73-cb833fa90ad4', $false)
+            if ($dc -lt 0) { return @{ AlreadyOptimal = $false; SkipStatus = 'SKIPPED_HARDWARE_UNSUPPORTED'; SkipReason = 'ESBATTTHRESHOLD not exposed'; Before = $null } }
+            if ($dc -eq 0) { return @{ AlreadyOptimal = $false; SkipStatus = 'SKIPPED_GUARD'; SkipReason = 'Energy Saver manually disabled (0%)'; Before = $null } }
+            return @{ AlreadyOptimal = ($dc -ge 30); Before = @{ Plan = $Env.ActivePlanGuid; Dc = $dc }; Reason = if ($dc -ge 30) { "Already >=30% ($dc%)" } else { "Raise Energy Saver threshold to 30% (was $dc%)" } }
+        }
+        Apply = {
+            param($Env, $Before)
+            & powercfg.exe /setdcvalueindex $Before.Plan 'de830923-a562-41af-a086-e3a2c6bad2da' 'e69653ca-cf7f-4f05-aa73-cb833fa90ad4' 30 | Out-Null
+            & powercfg.exe /setactive $Before.Plan | Out-Null
+        }
+        Verify = {
+            param($Env)
+            $dc = [WinOptNative]::ReadPowerValueIndex([Guid]$Env.ActivePlanGuid, [Guid]'de830923-a562-41af-a086-e3a2c6bad2da', [Guid]'e69653ca-cf7f-4f05-aa73-cb833fa90ad4', $false)
+            return ($dc -ge 30)
+        }
+        Revert = {
+            param($Env, $Before)
+            if ($Before -and $Before.Dc -ge 0) {
+                & powercfg.exe /setdcvalueindex $Before.Plan 'de830923-a562-41af-a086-e3a2c6bad2da' 'e69653ca-cf7f-4f05-aa73-cb833fa90ad4' ([uint32]$Before.Dc) | Out-Null
+                & powercfg.exe /setactive $Before.Plan | Out-Null
+            }
+        }
+    })
+
+    $tweaks.Add((New-WinOptPowerTweak -Id 'EFF-DC-08' -Name 'Pause Desktop Wallpaper Slideshow on Battery' -Category 'Efficiency & Battery' -Tier 'Tier2A' `
+        -SubgroupGuid '0d7dbae2-4294-402a-ba8e-26777e8488cd' -SettingGuid '309dce9b-bef4-4119-9921-a851fb12f0f4' `
+        -TargetValue 1 -ApplyAc $false -ApplyDc $true -Predicate $laptopBareMetal))
+
+    $tweaks.Add(@{
+        Id = 'EFF-DC-09'; Name = 'Win11 DC Battery Power Mode Overlay = Best Power Efficiency'; Category = 'Efficiency & Battery'; Tier = 'Tier2A'; Kind = 'Custom'; Criticality = 'Standard'
+        Predicate = {
+            param($Env)
+            if (-not $Env.IsWin11 -or -not $Env.IsLaptop -or -not $Env.IsBalancedPlan) { return @{ Eligible = $false; Reason = 'Win11 Balanced laptops only' } }
+            if ($Env.AcOnline) { return @{ Eligible = $false; Reason = 'Applies when running on DC battery (protects AC overlay)' } }
+            return @{ Eligible = $true; Reason = 'OK' }
+        }
+        Detect = {
+            param($Env)
+            $cur = [Guid]::Empty
+            $st = [WinOptNative]::PowerGetEffectiveOverlayScheme([ref]$cur)
+            $target = '961cc777-2547-4f9d-8174-7d86181b8a7a'
+            $curStr = $cur.ToString().ToLowerInvariant()
+            if ($st -ne 0) { return @{ AlreadyOptimal = $false; SkipStatus = 'SKIPPED_HARDWARE_UNSUPPORTED'; SkipReason = "Overlay API returned $st"; Before = $null } }
+            return @{ AlreadyOptimal = ($curStr -eq $target); Before = $curStr; Reason = "Set DC overlay to Best Power Efficiency (was $curStr)" }
+        }
+        Apply = {
+            param($Env, $Before)
+            $rc = [WinOptNative]::PowerSetActiveOverlayScheme([Guid]'961cc777-2547-4f9d-8174-7d86181b8a7a')
+            if ($rc -ne 0) { throw "PowerSetActiveOverlayScheme failed with code $rc" }
+        }
+        Verify = {
+            param($Env)
+            $cur = [Guid]::Empty
+            [void][WinOptNative]::PowerGetEffectiveOverlayScheme([ref]$cur)
+            return ($cur.ToString().ToLowerInvariant() -eq '961cc777-2547-4f9d-8174-7d86181b8a7a')
+        }
+        Revert = {
+            param($Env, $Before)
+            # Never clobber the AC overlay if user runs --revert while plugged in
+            if ($Before -and (-not $Env.AcOnline)) {
+                [void][WinOptNative]::PowerSetActiveOverlayScheme([Guid]$Before)
+            }
+        }
+    })
+
+    # --- v4.0 Tier 2A Security & Storage (SEC-2A-02, HW-18) ---
+    $tweaks.Add((New-WinOptRegTweak -Id 'SEC-2A-02' -Name 'Restrict Anonymous SAM & Share Enumeration (CIS L1)' -Category 'Security Hygiene' -Tier 'Tier2A' -Predicate $nonEnterprise2 -Entries @(
+        @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa'; Name = 'RestrictAnonymousSAM'; Type = 'DWord'; Value = 1 },
+        @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa'; Name = 'EveryoneIncludesAnonymous'; Type = 'DWord'; Value = 0 }
+    )))
+
+    $tweaks.Add(@{
+        Id = 'HW-18'; Name = 'Disable HDD-Era ReadyBoot ETW Boot-Trace on SSD/NVMe'; Category = 'Memory & Storage'; Tier = 'Tier2A'; Kind = 'Custom'; Criticality = 'StorageCritical'
+        Predicate = { param($Env) if ($Env.IsBareMetalX64 -and $Env.SysDiskIsSsd) { @{ Eligible = $true; Reason = 'OK' } } else { @{ Eligible = $false; Reason = 'Bare-metal SSD/NVMe system drive only' } } }
+        Detect = {
+            param($Env)
+            $p = 'HKLM:\SYSTEM\CurrentControlSet\Control\WMI\Autologger\ReadyBoot'
+            if (-not (Test-Path $p)) { return @{ AlreadyOptimal = $true; Before = $null; Reason = 'ReadyBoot key absent' } }
+            $s = Get-WinOptRegSnapshot -Path $p -Name 'Start'
+            $opt = ($s.Existed -and [int]$s.Value -eq 0)
+            return @{ AlreadyOptimal = $opt; Before = $s; Reason = if ($opt) { 'ReadyBoot ETW already disabled' } else { 'Disable ReadyBoot circular boot-trace WAF on SSD' } }
+        }
+        Apply  = { param($Env, $Before) Set-WinOptRegValue -Path $Before.Path -Name 'Start' -Type 'DWord' -Value 0 }
+        Verify = { param($Env) return (Test-WinOptRegEqual -Snap (Get-WinOptRegSnapshot -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\WMI\Autologger\ReadyBoot' -Name 'Start') -Type 'DWord' -Expected 0) }
+        Revert = { param($Env, $Before) Restore-WinOptRegSnapshot -Snap $Before }
+    })
+
+    # =========================================================================
+    # v4.0 TIER 2B: OPT-IN PRIVACY, NETWORK, STABILITY, EFFICIENCY & SECURITY
+    # =========================================================================
+    $tweaks.Add((New-WinOptRegTweak -Id 'OPT-PRV-01' -Name 'Disable Cross-Device Cloud Clipboard Sync (Keep Local Win+V)' -Category 'Opt-In' -Tier 'Tier2B' -Entries @(
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System'; Name = 'AllowCrossDeviceClipboard'; Type = 'DWord'; Value = 0 }
+    )))
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'OPT-PRV-02' -Name 'Disable Full Windows Spotlight (Including Lock Screen Rotation)' -Category 'Opt-In' -Tier 'Tier2B' -Entries @(
+        @{ Path = 'HKCU*\Software\Policies\Microsoft\Windows\CloudContent'; Name = 'DisableWindowsSpotlightFeatures'; Type = 'DWord'; Value = 1 },
+        @{ Path = 'HKCU*\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'; Name = 'RotatingLockScreenEnabled'; Type = 'DWord'; Value = 0 }
+    )))
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'OPT-PRV-03' -Name 'Disable Windows Settings Cloud Sync' -Category 'Opt-In' -Tier 'Tier2B' -Predicate $nonEnterprise2 -Entries @(
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\SettingSync'; Name = 'DisableSettingSync'; Type = 'DWord'; Value = 2 },
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\SettingSync'; Name = 'DisableSettingSyncUserOverride'; Type = 'DWord'; Value = 1 }
+    )))
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'OPT-PRV-04' -Name 'Disable System-Wide Windows Location Services' -Category 'Opt-In' -Tier 'Tier2B' -Predicate $nonEnterprise2 -Entries @(
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\LocationAndSensors'; Name = 'DisableLocation'; Type = 'DWord'; Value = 1 }
+    )))
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'OPT-PRV-05' -Name 'Strict Offline Office Connected Experiences (No Cloud Features)' -Category 'Opt-In' -Tier 'Tier2B' `
+        -Predicate {
+            param($Env)
+            if ($Env.IsEnterpriseManaged) { return @{ Eligible = $false; Reason = 'Skipped on Domain/MDM' } }
+            $oPath = Resolve-WinOptRegPath -Path 'HKCU*\Software\Microsoft\Office\16.0' -Env $Env
+            if ((Test-Path $oPath) -or (Test-Path 'HKLM:\SOFTWARE\Microsoft\Office\16.0')) { return @{ Eligible = $true; Reason = 'OK' } }
+            return @{ Eligible = $false; Reason = 'Microsoft Office 16.0 not installed' }
+        } `
+        -Entries @(
+            @{ Path = 'HKCU*\Software\Policies\Microsoft\office\16.0\common\privacy'; Name = 'usercontentdisabled'; Type = 'DWord'; Value = 2 },
+            @{ Path = 'HKCU*\Software\Policies\Microsoft\office\16.0\common\privacy'; Name = 'downloadcontentdisabled'; Type = 'DWord'; Value = 2 },
+            @{ Path = 'HKCU*\Software\Policies\Microsoft\office\16.0\common\privacy'; Name = 'controllerconnectedservicesenabled'; Type = 'DWord'; Value = 2 }
+        )))
+
+    $tweaks.Add((New-WinOptAppxTweak -Id 'OPT-PRV-06A' -Name 'Remove Standalone Microsoft Copilot App' -PackagePattern 'Microsoft.Copilot' -Tier 'Tier2B'))
+    $tweaks.Add((New-WinOptAppxTweak -Id 'OPT-PRV-06B' -Name 'Remove Clipchamp Video Editor App' -PackagePattern 'Clipchamp.Clipchamp' -Tier 'Tier2B'))
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'OPT-PRV-07' -Name 'Disable Online Speech Recognition & Speech Model Updates' -Category 'Opt-In' -Tier 'Tier2B' -Entries @(
+        @{ Path = 'HKCU*\Software\Microsoft\Speech_OneCore\Settings\OnlineSpeechPrivacy'; Name = 'HasAccepted'; Type = 'DWord'; Value = 0 },
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Speech'; Name = 'AllowSpeechModelUpdate'; Type = 'DWord'; Value = 0 }
+    )))
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'OPT-NET-01' -Name 'Disable WinHTTP WPAD Auto-Proxy Discovery' -Category 'Opt-In' -Tier 'Tier2B' -Criticality 'NetworkCritical' -Predicate $nonEnterprise2 -Entries @(
+        @{ Path = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\WinHttp'; Name = 'DisableWpad'; Type = 'DWord'; Value = 1 }
+    )))
+
+    $tweaks.Add(@{
+        Id = 'OPT-NET-02'; Name = 'Disable NetBIOS over TCP/IP on Physical Adapters'; Category = 'Opt-In'; Tier = 'Tier2B'; Kind = 'Custom'; Criticality = 'NetworkCritical'
+        Predicate = {
+            param($Env)
+            if ($Env.IsEnterpriseManaged -or $Env.IsRdpActive) { return @{ Eligible = $false; Reason = 'Skipped on Domain/MDM or active RDP' } }
+            return @{ Eligible = $true; Reason = 'OK' }
+        }
+        Detect = {
+            param($Env)
+            $nics = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) { $Env.Cache.UpNics } else { @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' }) }
+            $toChange = @()
+            foreach ($n in @($nics)) {
+                if (-not $n -or -not $n.InterfaceGuid) { continue }
+                $p = "HKLM:\SYSTEM\CurrentControlSet\Services\NetBT\Parameters\Interfaces\Tcpip_$($n.InterfaceGuid)"
+                if (Test-Path $p) {
+                    $s = Get-WinOptRegSnapshot -Path $p -Name 'NetbiosOptions'
+                    if (-not ($s.Existed -and [int]$s.Value -eq 2)) { $toChange += $s }
+                }
+            }
+            return @{ AlreadyOptimal = ($toChange.Count -eq 0); Before = $toChange; Reason = if ($toChange.Count -gt 0) { "Disable NetBIOS on $($toChange.Count) physical adapter(s)" } else { 'NetBIOS already disabled' } }
+        }
+        Apply  = { param($Env, $Before) foreach ($s in @($Before)) { Set-WinOptRegValue -Path $s.Path -Name 'NetbiosOptions' -Type 'DWord' -Value 2 } }
+        Verify = {
+            param($Env)
+            $nics = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) { $Env.Cache.UpNics } else { @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' }) }
+            foreach ($n in @($nics)) {
+                if (-not $n -or -not $n.InterfaceGuid) { continue }
+                $p = "HKLM:\SYSTEM\CurrentControlSet\Services\NetBT\Parameters\Interfaces\Tcpip_$($n.InterfaceGuid)"
+                if (Test-Path $p) {
+                    $s = Get-WinOptRegSnapshot -Path $p -Name 'NetbiosOptions'
+                    if (-not ($s.Existed -and [int]$s.Value -eq 2)) { return $false }
+                }
+            }
+            return $true
+        }
+        Revert = { param($Env, $Before) foreach ($s in @($Before)) { Restore-WinOptRegSnapshot -Snap $s } }
+    })
+
+    $tweaks.Add(@{
+        Id = 'OPT-NET-03'; Name = 'Harden SMB Client (Require Signing & Block Insecure Guest Auth)'; Category = 'Opt-In'; Tier = 'Tier2B'; Kind = 'Custom'; Criticality = 'NetworkCritical'
+        Predicate = $nonEnterprise2
+        Detect = {
+            param($Env)
+            $sGuest = Get-WinOptRegSnapshot -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters' -Name 'AllowInsecureGuestAuth'
+            $guestOk = (-not $sGuest.Existed) -or ([int]$sGuest.Value -eq 0)
+            $cfg = $null
+            if (Get-Command 'Get-SmbClientConfiguration' -ErrorAction SilentlyContinue) {
+                try { $cfg = Get-SmbClientConfiguration -ErrorAction SilentlyContinue } catch {}
+            }
+            $sigOk = if ($null -ne $cfg) { [bool]$cfg.RequireSecuritySignature } else { $true }
+            return @{
+                AlreadyOptimal = ($guestOk -and $sigOk)
+                Before         = @{ GuestSnap = $sGuest; WasReqSig = if ($null -ne $cfg) { [bool]$cfg.RequireSecuritySignature } else { $null } }
+                Reason         = if ($guestOk -and $sigOk) { 'SMB Client already hardened' } else { 'Require SMB client signing & block insecure guest auth' }
+            }
+        }
+        Apply = {
+            param($Env, $Before)
+            Set-WinOptRegValue -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters' -Name 'AllowInsecureGuestAuth' -Type 'DWord' -Value 0
+            if ($null -ne $Before.WasReqSig -and -not $Before.WasReqSig) {
+                Set-SmbClientConfiguration -RequireSecuritySignature $true -Confirm:$false -Force -ErrorAction Stop
+            }
+        }
+        Verify = {
+            param($Env)
+            $sGuest = Get-WinOptRegSnapshot -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters' -Name 'AllowInsecureGuestAuth'
+            if ($sGuest.Existed -and [int]$sGuest.Value -ne 0) { return $false }
+            if (Get-Command 'Get-SmbClientConfiguration' -ErrorAction SilentlyContinue) {
+                try { $cfg = Get-SmbClientConfiguration -ErrorAction SilentlyContinue; if ($null -ne $cfg -and -not [bool]$cfg.RequireSecuritySignature) { return $false } } catch {}
+            }
+            return $true
+        }
+        Revert = {
+            param($Env, $Before)
+            if ($Before.GuestSnap) { Restore-WinOptRegSnapshot -Snap $Before.GuestSnap }
+            if ($null -ne $Before.WasReqSig -and -not $Before.WasReqSig) {
+                Set-SmbClientConfiguration -RequireSecuritySignature $false -Confirm:$false -Force -ErrorAction SilentlyContinue
+            }
+        }
+    })
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'OPT-32' -Name 'Defer Windows Quality Updates by 7 Days (Pro/Edu Stability Buffer)' -Category 'Opt-In' -Tier 'Tier2B' `
+        -Predicate { param($Env) if (-not $Env.IsHome -and -not $Env.IsEnterpriseManaged) { @{ Eligible = $true; Reason = 'OK' } } else { @{ Eligible = $false; Reason = 'Pro/Edu non-MDM only' } } } `
+        -Entries @(
+            @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'; Name = 'DeferQualityUpdates'; Type = 'DWord'; Value = 1 },
+            @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'; Name = 'DeferQualityUpdatesPeriodInDays'; Type = 'DWord'; Value = 7 }
+        )))
+
+    $tweaks.Add(@{
+        Id = 'OPT-34'; Name = 'Enable Bounded Local App Crash Minidumps (WER LocalDumps, Max 5)'; Category = 'Opt-In'; Tier = 'Tier2B'; Kind = 'Custom'; Criticality = 'Standard'
+        Predicate = $null
+        Detect = {
+            param($Env)
+            $kp = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps'
+            $keyExisted = Test-Path $kp
+            $sFolder = Get-WinOptRegSnapshot -Path $kp -Name 'DumpFolder'
+            $sCount  = Get-WinOptRegSnapshot -Path $kp -Name 'DumpCount'
+            $sType   = Get-WinOptRegSnapshot -Path $kp -Name 'DumpType'
+            $opt = $keyExisted -and (Test-WinOptRegEqual -Snap $sCount -Type 'DWord' -Expected 5) -and (Test-WinOptRegEqual -Snap $sType -Type 'DWord' -Expected 1)
+            return @{
+                AlreadyOptimal = $opt
+                Before         = @{ KeyExisted = $keyExisted; Folder = $sFolder; Count = $sCount; Type = $sType }
+                Reason         = if ($opt) { 'LocalDumps already configured' } else { 'Configure bounded WER LocalDumps (DumpType=1, DumpCount=5)' }
+            }
+        }
+        Apply = {
+            param($Env, $Before)
+            $kp = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps'
+            Set-WinOptRegValue -Path $kp -Name 'DumpFolder' -Type 'ExpandString' -Value '%LOCALAPPDATA%\CrashDumps'
+            Set-WinOptRegValue -Path $kp -Name 'DumpCount' -Type 'DWord' -Value 5
+            Set-WinOptRegValue -Path $kp -Name 'DumpType' -Type 'DWord' -Value 1
+        }
+        Verify = {
+            param($Env)
+            $kp = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps'
+            return ((Test-Path $kp) -and (Test-WinOptRegEqual -Snap (Get-WinOptRegSnapshot -Path $kp -Name 'DumpCount') -Type 'DWord' -Expected 5) -and (Test-WinOptRegEqual -Snap (Get-WinOptRegSnapshot -Path $kp -Name 'DumpType') -Type 'DWord' -Expected 1))
+        }
+        Revert = {
+            param($Env, $Before)
+            $kp = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps'
+            Restore-WinOptRegSnapshot -Snap $Before.Folder
+            Restore-WinOptRegSnapshot -Snap $Before.Count
+            Restore-WinOptRegSnapshot -Snap $Before.Type
+            if (-not $Before.KeyExisted -and (Test-Path $kp)) {
+                $item = Get-Item -Path $kp -ErrorAction SilentlyContinue
+                if ($item -and $item.ValueCount -eq 0 -and $item.SubKeyCount -eq 0) {
+                    Remove-Item -Path $kp -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+    })
+
+    $tweaks.Add(@{
+        Id = 'OPT-35'; Name = 'Idle-Guarded Stale Windows Update Download Cache Cleanup (>7d)'; Category = 'Opt-In'; Tier = 'Tier2B'; Kind = 'Custom'; Criticality = 'Standard'
+        Predicate = {
+            param($Env)
+            if ((Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') -or
+                (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\PackagesPending') -or
+                (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') -or
+                (Test-Path "$env:SystemRoot\WinSxS\pending.xml")) {
+                return @{ Eligible = $false; Reason = 'Pending Windows Update reboot/servicing active' }
+            }
+            $wu = Get-Service -Name 'wuauserv' -ErrorAction SilentlyContinue
+            $ti = Get-Service -Name 'TrustedInstaller' -ErrorAction SilentlyContinue
+            if (($wu -and $wu.Status -eq 'Running') -or ($ti -and $ti.Status -eq 'Running')) {
+                return @{ Eligible = $false; Reason = 'Windows Update / TrustedInstaller currently active' }
+            }
+            return @{ Eligible = $true; Reason = 'OK' }
+        }
+        Detect = {
+            param($Env)
+            $dlDir = "$env:SystemRoot\SoftwareDistribution\Download"
+            if (-not (Test-Path -LiteralPath $dlDir)) { return @{ AlreadyOptimal = $true; Before = @(); Reason = 'Download cache absent' } }
+            $cutoff = (Get-Date).AddDays(-7)
+            $old = @(Get-ChildItem -LiteralPath $dlDir -Recurse -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -lt $cutoff } | Select-Object -ExpandProperty FullName)
+            return @{ AlreadyOptimal = ($old.Count -eq 0); Before = $old; Reason = if ($old.Count -gt 0) { "Remove $($old.Count) stale WU download file(s) >7d" } else { 'WU download cache clean' } }
+        }
+        Apply = {
+            param($Env, $Before)
+            $wu = Get-Service -Name 'wuauserv' -ErrorAction SilentlyContinue
+            if ($wu -and $wu.Status -eq 'Running') { return }
+            foreach ($f in @($Before)) {
+                if ($f -and (Test-Path -LiteralPath $f)) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+            }
+        }
+        Verify = { return $true }
+        Revert = $null
+    })
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'OPT-36' -Name 'Isolate File Explorer Folder Windows in Separate Process (>=16 GB RAM)' -Category 'Opt-In' -Tier 'Tier2B' `
+        -Predicate { param($Env) if ($Env.RamGb -ge 15) { @{ Eligible = $true; Reason = 'OK' } } else { @{ Eligible = $false; Reason = 'Requires >=16 GB RAM' } } } `
+        -Entries @(
+            @{ Path = 'HKCU*\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'SeparateProcess'; Type = 'DWord'; Value = 1 }
+        )))
+
+    # --- v4.0 Tier 2B Extended Laptop Battery Suite (OPT-EFF-01..04) ---
+    $tweaks.Add((New-WinOptPowerTweak -Id 'OPT-EFF-01' -Name 'Disable CPU Turbo Boost on DC Battery (Silent Fans / Max Battery)' -Category 'Opt-In' -Tier 'Tier2B' `
+        -SubgroupGuid '54533251-82be-4824-96c1-47b60b740d00' -SettingGuid 'be337238-0d82-4146-a960-4f3749d470c7' `
+        -TargetValue 0 -ApplyAc $false -ApplyDc $true -Predicate $laptopBareMetal))
+
+    $tweaks.Add(@{
+        Id = 'OPT-EFF-02'; Name = 'DC Battery Display Dim (60s) & Energy Saver Brightness (50%)'; Category = 'Opt-In'; Tier = 'Tier2B'; Kind = 'PowerCfg'; Criticality = 'Standard'
+        Predicate = $laptopBareMetal
+        Detect = {
+            param($Env)
+            if ([string]::IsNullOrEmpty($Env.ActivePlanGuid)) { return @{ AlreadyOptimal = $false; SkipStatus = 'SKIPPED_ERROR'; SkipReason = 'No active power plan'; Before = $null } }
+            $plan = [Guid]$Env.ActivePlanGuid
+            $specs = @(
+                @{ Sub = '7516b95f-f776-4464-8c53-06167f40cc99'; Set = '17aaa29b-8b43-4b94-aafe-35f64daaf1ee'; Target = 60 },
+                @{ Sub = 'de830923-a562-41af-a086-e3a2c6bad2da'; Set = '13d09884-f74e-474a-a852-b6bde8ad03a8'; Target = 50 }
+            )
+            $items = @()
+            $allOk = $true
+            foreach ($sp in $specs) {
+                $v = [WinOptNative]::ReadPowerValueIndex($plan, [Guid]$sp.Sub, [Guid]$sp.Set, $false)
+                if ($v -ge 0) {
+                    $items += @{ Sub = $sp.Sub; Set = $sp.Set; Dc = $v; Target = $sp.Target }
+                    if ($v -ne $sp.Target) { $allOk = $false }
+                }
+            }
+            if ($items.Count -eq 0) { return @{ AlreadyOptimal = $false; SkipStatus = 'SKIPPED_HARDWARE_UNSUPPORTED'; SkipReason = 'Display dim/ES brightness GUIDs not exposed'; Before = $null } }
+            return @{ AlreadyOptimal = $allOk; Before = @{ Plan = $Env.ActivePlanGuid; Items = $items }; Reason = if ($allOk) { 'Already set' } else { 'Set DC dim=60s & Energy Saver brightness=50%' } }
+        }
+        Apply = {
+            param($Env, $Before)
+            foreach ($it in @($Before.Items)) {
+                & powercfg.exe /setdcvalueindex $Before.Plan $it.Sub $it.Set ([uint32]$it.Target) | Out-Null
+            }
+            & powercfg.exe /setactive $Before.Plan | Out-Null
+        }
+        Verify = {
+            param($Env)
+            $plan = [Guid]$Env.ActivePlanGuid
+            foreach ($sp in @(
+                @{ Sub = '7516b95f-f776-4464-8c53-06167f40cc99'; Set = '17aaa29b-8b43-4b94-aafe-35f64daaf1ee'; Target = 60 },
+                @{ Sub = 'de830923-a562-41af-a086-e3a2c6bad2da'; Set = '13d09884-f74e-474a-a852-b6bde8ad03a8'; Target = 50 }
+            )) {
+                $v = [WinOptNative]::ReadPowerValueIndex($plan, [Guid]$sp.Sub, [Guid]$sp.Set, $false)
+                if ($v -ge 0 -and $v -ne $sp.Target) { return $false }
+            }
+            return $true
+        }
+        Revert = {
+            param($Env, $Before)
+            if ($Before -and $Before.Plan) {
+                foreach ($it in @($Before.Items)) {
+                    if ([int]$it.Dc -ge 0) { & powercfg.exe /setdcvalueindex $Before.Plan $it.Sub $it.Set ([uint32]$it.Dc) | Out-Null }
+                }
+                & powercfg.exe /setactive $Before.Plan | Out-Null
+            }
+        }
+    })
+
+    $tweaks.Add((New-WinOptPowerTweak -Id 'OPT-EFF-03' -Name 'DC Battery Wi-Fi Maximum Power Saving Mode' -Category 'Opt-In' -Tier 'Tier2B' `
+        -SubgroupGuid '19cbb8fa-5279-450e-9fac-8a3d5fedd0c1' -SettingGuid '12bbebe6-58d6-4636-95bb-3217ef867c1a' `
+        -TargetValue 3 -ApplyAc $false -ApplyDc $true -Predicate $laptopBareMetal))
+
+    $tweaks.Add(@{
+        Id = 'OPT-EFF-04'; Name = 'S0ix Hibernate After 30 Min Sleep on Battery (Zero Overnight Drain)'; Category = 'Opt-In'; Tier = 'Tier2B'; Kind = 'PowerCfg'; Criticality = 'Standard'
+        Predicate = {
+            param($Env)
+            if ($Env.IsLaptop -and $Env.IsBareMetalX64 -and $Env.IsS0ix -and $Env.HiberFilePresent) { @{ Eligible = $true; Reason = 'OK' } } else { @{ Eligible = $false; Reason = 'S0ix laptops with Hibernate enabled only' } }
+        }
+        Detect = {
+            param($Env)
+            if ([string]::IsNullOrEmpty($Env.ActivePlanGuid)) { return @{ AlreadyOptimal = $false; SkipStatus = 'SKIPPED_ERROR'; SkipReason = 'No active power plan'; Before = $null } }
+            $dc = [WinOptNative]::ReadPowerValueIndex([Guid]$Env.ActivePlanGuid, [Guid]'238c9fa8-0aad-41ed-83f4-97be242c8f20', [Guid]'9d7815a6-7ee4-497e-8888-515a05f02364', $false)
+            if ($dc -lt 0) { return @{ AlreadyOptimal = $false; SkipStatus = 'SKIPPED_HARDWARE_UNSUPPORTED'; SkipReason = 'HIBERNATEIDLE GUID not exposed'; Before = $null } }
+            $opt = ($dc -gt 0 -and $dc -le 1800)
+            return @{ AlreadyOptimal = $opt; Before = @{ Plan = $Env.ActivePlanGuid; Dc = $dc }; Reason = if ($opt) { "Hibernate timeout already <=30m (${dc}s)" } else { "Set DC Hibernate-after-sleep=1800s (was ${dc}s)" } }
+        }
+        Apply = {
+            param($Env, $Before)
+            & powercfg.exe /setdcvalueindex $Before.Plan '238c9fa8-0aad-41ed-83f4-97be242c8f20' '9d7815a6-7ee4-497e-8888-515a05f02364' 1800 | Out-Null
+            & powercfg.exe /setactive $Before.Plan | Out-Null
+        }
+        Verify = {
+            param($Env)
+            $dc = [WinOptNative]::ReadPowerValueIndex([Guid]$Env.ActivePlanGuid, [Guid]'238c9fa8-0aad-41ed-83f4-97be242c8f20', [Guid]'9d7815a6-7ee4-497e-8888-515a05f02364', $false)
+            return ($dc -gt 0 -and $dc -le 1800)
+        }
+        Revert = {
+            param($Env, $Before)
+            if ($Before -and $Before.Dc -ge 0) {
+                & powercfg.exe /setdcvalueindex $Before.Plan '238c9fa8-0aad-41ed-83f4-97be242c8f20' '9d7815a6-7ee4-497e-8888-515a05f02364' ([uint32]$Before.Dc) | Out-Null
+                & powercfg.exe /setactive $Before.Plan | Out-Null
+            }
+        }
+    })
+
+    # --- v4.0 Tier 2B Security Hygiene Opt-Ins (OPT-SEC-02, OPT-SEC-04, OPT-SEC-05, OPT-SEC-PS2) ---
+    $csBase = 'HKCU*\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore'
+    $tweaks.Add((New-WinOptRegTweak -Id 'OPT-SEC-02' -Name 'Deny Personal UWP Data Access (Contacts/Email/Calendar/Calls/Chat)' -Category 'Opt-In' -Tier 'Tier2B' -Entries @(
+        @{ Path = "$csBase\contacts"; Name = 'Value'; Type = 'String'; Value = 'Deny' },
+        @{ Path = "$csBase\appointments"; Name = 'Value'; Type = 'String'; Value = 'Deny' },
+        @{ Path = "$csBase\email"; Name = 'Value'; Type = 'String'; Value = 'Deny' },
+        @{ Path = "$csBase\phoneCallHistory"; Name = 'Value'; Type = 'String'; Value = 'Deny' },
+        @{ Path = "$csBase\chat"; Name = 'Value'; Type = 'String'; Value = 'Deny' }
+    )))
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'OPT-SEC-04' -Name 'Hide Lock Screen Notification Toasts (Non-Locking)' -Category 'Opt-In' -Tier 'Tier2B' -Entries @(
+        @{ Path = 'HKCU*\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings'; Name = 'NOC_GLOBAL_SETTING_ALLOW_TOASTS_ABOVE_LOCK'; Type = 'DWord'; Value = 0 }
+    )))
+
+    $tweaks.Add(@{
+        Id = 'OPT-SEC-05'; Name = 'Enable LSA Protection Without UEFI Lock (RunAsPPL=2, Win11 22H2+)'; Category = 'Opt-In'; Tier = 'Tier2B'; Kind = 'Custom'; Criticality = 'Standard'
+        Predicate = {
+            param($Env)
+            if ($Env.BuildNumber -ge 22621 -and -not $Env.IsEnterpriseManaged) { @{ Eligible = $true; Reason = 'OK' } } else { @{ Eligible = $false; Reason = 'Win11 22H2+ non-MDM only' } }
+        }
+        Detect = {
+            param($Env)
+            $s = Get-WinOptRegSnapshot -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' -Name 'RunAsPPL'
+            # Never downgrade existing UEFI-locked RunAsPPL=1
+            $opt = ($s.Existed -and $s.Type -eq 'DWord' -and [int]$s.Value -in @(1, 2))
+            return @{ AlreadyOptimal = $opt; Before = $s; Reason = if ($opt) { "RunAsPPL already enabled ($($s.Value))" } else { 'Set RunAsPPL=2 (software-reversible LSA protection)' } }
+        }
+        Apply  = { param($Env, $Before) Set-WinOptRegValue -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' -Name 'RunAsPPL' -Type 'DWord' -Value 2 }
+        Verify = {
+            param($Env)
+            $s = Get-WinOptRegSnapshot -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' -Name 'RunAsPPL'
+            return ($s.Existed -and [int]$s.Value -in @(1, 2))
+        }
+        Revert = { param($Env, $Before) Restore-WinOptRegSnapshot -Snap $Before }
+    })
+
+    $tweaks.Add(@{
+        Id = 'OPT-SEC-PS2'; Name = 'Disable Legacy PowerShell 2.0 Engine (Slow / Reboot Recommended)'; Category = 'Opt-In'; Tier = 'Tier2B'; Kind = 'Custom'; Criticality = 'Standard'
+        Predicate = {
+            param($Env)
+            if ($Env.BuildNumber -lt 26100 -and -not $Env.IsEnterpriseManaged) { @{ Eligible = $true; Reason = 'OK' } } else { @{ Eligible = $false; Reason = 'Win10 / Win11 <24H2 non-MDM only' } }
+        }
+        Detect = {
+            param($Env)
+            try {
+                $f = Get-WindowsOptionalFeature -Online -FeatureName 'MicrosoftWindowsPowerShellV2Root' -ErrorAction SilentlyContinue
+                if (-not $f -or $f.State -ne 'Enabled') { return @{ AlreadyOptimal = $true; Before = $false; Reason = 'PowerShell 2.0 already disabled/absent' } }
+                return @{ AlreadyOptimal = $false; Before = $true; Reason = 'Disable legacy PowerShell 2.0 optional feature' }
+            } catch {
+                return @{ AlreadyOptimal = $true; Before = $false; Reason = 'DISM feature query unavailable' }
+            }
+        }
+        Apply  = { param($Env, $Before) Disable-WindowsOptionalFeature -Online -FeatureName 'MicrosoftWindowsPowerShellV2Root' -NoRestart -ErrorAction Stop | Out-Null }
+        Verify = {
+            param($Env)
+            $f = Get-WindowsOptionalFeature -Online -FeatureName 'MicrosoftWindowsPowerShellV2Root' -ErrorAction SilentlyContinue
+            return (-not $f -or $f.State -ne 'Enabled')
+        }
+        Revert = { param($Env, $Before) if ($Before) { try { Enable-WindowsOptionalFeature -Online -FeatureName 'MicrosoftWindowsPowerShellV2Root' -NoRestart -ErrorAction SilentlyContinue | Out-Null } catch {} } }
     })
 
     return $tweaks.ToArray()
@@ -3737,6 +5129,450 @@ function Get-WinOptAdvisories {
         }
     } catch {}
 
+    # =========================================================================
+    # v4.0 ZERO-WRITE ADVISORIES (ADV-22..ADV-42)
+    # =========================================================================
+
+    # ADV-22: Plaintext / Unencrypted DNS on Win11 (Network Privacy)
+    if ($Env.IsWin11) {
+        try {
+            if (Get-Command 'Get-DnsClientDohServerAddress' -ErrorAction SilentlyContinue) {
+                $dohSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+                foreach ($d in @(Get-DnsClientDohServerAddress -ErrorAction SilentlyContinue)) {
+                    if ($d -and $d.ServerAddress) { [void]$dohSet.Add([string]$d.ServerAddress) }
+                }
+                $nics = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) { $Env.Cache.UpNics } else { @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' }) }
+                $hasDohIp = $false
+                $hasAnyDns = $false
+                foreach ($n in @($nics)) {
+                    $dnsList = @(Get-DnsClientServerAddress -InterfaceIndex $n.ifIndex -ErrorAction SilentlyContinue | ForEach-Object { $_.ServerAddresses })
+                    foreach ($ip in $dnsList) {
+                        if ($ip) {
+                            $hasAnyDns = $true
+                            if ($dohSet.Contains([string]$ip)) { $hasDohIp = $true }
+                        }
+                    }
+                }
+                if ($hasAnyDns -and -not $hasDohIp) {
+                    $adv.Add([PSCustomObject]@{ Id = 'ADV-22'; Severity = 'INFO'; Message = 'Active DNS is not in Windows DoH template list (plaintext ISP/router DNS, unless your router/Pi-hole forwards over DoH/DoT).' })
+                }
+            }
+        } catch {}
+    }
+
+    # ADV-23: Legacy SMBv1 or Insecure Guest Auth (Fast Registry-Only Check)
+    try {
+        $smb1Srv = Get-WinOptRegSnapshot -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters' -Name 'SMB1'
+        $smb1Cli = Get-WinOptRegSnapshot -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\mrxsmb10' -Name 'Start'
+        $guest   = Get-WinOptRegSnapshot -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters' -Name 'AllowInsecureGuestAuth'
+        $issues = @()
+        if ($smb1Srv.Existed -and [int]$smb1Srv.Value -eq 1) { $issues += 'SMBv1 Server' }
+        if ($smb1Cli.Existed -and [int]$smb1Cli.Value -lt 4) { $issues += 'SMBv1 Client' }
+        if ($guest.Existed -and [int]$guest.Value -eq 1)     { $issues += 'AllowInsecureGuestAuth=1' }
+        if ($issues.Count -gt 0) {
+            $adv.Add([PSCustomObject]@{ Id = 'ADV-23'; Severity = 'WARN'; Message = "Legacy/insecure SMB configuration detected ($($issues -join ', ')). Consider -OptIn OPT-NET-03 or disabling SMB1 in Windows Features." })
+        }
+    } catch {}
+
+    # ADV-24: Laptop Wi-Fi Random Hardware Addresses OFF (REG_BINARY byte[0])
+    if ($Env.IsLaptop) {
+        try {
+            $nics = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) { $Env.Cache.UpNics } else { @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' }) }
+            $wifi = $nics | Where-Object { $_.MediaType -match '802\.11' -or $_.Name -match 'Wi-Fi|Wireless|WLAN' } | Select-Object -First 1
+            if ($wifi -and $wifi.InterfaceGuid) {
+                $sMac = Get-WinOptRegSnapshot -Path "HKLM:\SOFTWARE\Microsoft\WlanSvc\Interfaces\$($wifi.InterfaceGuid)" -Name 'RandomMacState'
+                $macOff = $false
+                if (-not $sMac.Existed) { $macOff = $true }
+                elseif ($sMac.Type -eq 'Binary' -and $sMac.Value) {
+                    $bytes = [Convert]::FromBase64String([string]$sMac.Value)
+                    if ($bytes.Length -gt 0 -and $bytes[0] -eq 0) { $macOff = $true }
+                } elseif ($sMac.Type -eq 'DWord' -and [int]$sMac.Value -eq 0) { $macOff = $true }
+                if ($macOff) {
+                    $adv.Add([PSCustomObject]@{ Id = 'ADV-24'; Severity = 'INFO'; Message = 'Laptop Wi-Fi Random Hardware Addresses is OFF. Enable in Settings > Network & internet > Wi-Fi for public network privacy.' })
+                }
+            }
+        } catch {}
+    }
+
+    # ADV-25: Broken NCSI Active Probing (Third-Party Debloater Hazard)
+    try {
+        $ncsi1 = Get-WinOptRegSnapshot -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\NlaSvc\Parameters\Internet' -Name 'EnableActiveProbing'
+        $ncsi2 = Get-WinOptRegSnapshot -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\NetworkConnectivityStatusIndicator' -Name 'NoActiveProbe'
+        if (($ncsi1.Existed -and $ncsi1.Type -eq 'DWord' -and [int]$ncsi1.Value -eq 0) -or ($ncsi2.Existed -and $ncsi2.Type -eq 'DWord' -and [int]$ncsi2.Value -eq 1)) {
+            $adv.Add([PSCustomObject]@{ Id = 'ADV-25'; Severity = 'WARN'; Message = 'NCSI Active Probing is disabled (breaks Wi-Fi captive portals, Microsoft Store, and Office activation on Win11).' })
+        }
+    } catch {}
+
+    # ADV-26: Privacy Posture Audit (Optional Telemetry, Standalone Copilot, NonPackaged Location, Aggressive Hosts File)
+    try {
+        $polTel = Get-WinOptRegSnapshot -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection' -Name 'AllowTelemetry'
+        $curTel = Get-WinOptRegSnapshot -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\DataCollection' -Name 'AllowTelemetry'
+        $effTel = if ($polTel.Existed) { [int]$polTel.Value } elseif ($curTel.Existed) { [int]$curTel.Value } else { 3 }
+        if ($effTel -ge 2) {
+            $adv.Add([PSCustomObject]@{ Id = 'ADV-26'; Severity = 'INFO'; Message = "Optional diagnostic telemetry is active (effective AllowTelemetry=$effTel). Apply trim Tier 1 to minimize to Required-only." })
+        }
+        $userAppx = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) { $Env.Cache.UserAppx } else { @() }
+        if ($userAppx | Where-Object { $_.Name -like 'Microsoft.Copilot*' } | Select-Object -First 1) {
+            $adv.Add([PSCustomObject]@{ Id = 'ADV-26'; Severity = 'INFO'; Message = 'Standalone Microsoft.Copilot AppX is installed. Pass -OptIn OPT-PRV-06A to remove.' })
+        }
+        $hostsPath = "$env:SystemRoot\System32\drivers\etc\hosts"
+        if (Test-Path -LiteralPath $hostsPath) {
+            $hInfo = Get-Item -LiteralPath $hostsPath -ErrorAction SilentlyContinue
+            if ($hInfo -and $hInfo.Length -lt 2MB) {
+                $msBlocks = 0
+                foreach ($line in [System.IO.File]::ReadLines($hostsPath)) {
+                    if ($line -match '^\s*(0\.0\.0\.0|127\.0\.0\.1)\s+.*(microsoft\.com|windowsupdate\.com|live\.com|xboxlive\.com)') { $msBlocks++ }
+                }
+                if ($msBlocks -ge 5) {
+                    $adv.Add([PSCustomObject]@{ Id = 'ADV-26'; Severity = 'WARN'; Message = "Detected $msBlocks Microsoft domain block(s) in hosts file (can break Store, Xbox, or Windows Update)." })
+                }
+            }
+        }
+        $locRoot = Resolve-WinOptRegPath -Path 'HKCU*\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location' -Env $Env
+        if (Test-Path $locRoot) {
+            $npPath = Join-Path $locRoot 'NonPackaged'
+            $npActive = 0
+            if (Test-Path $npPath) {
+                foreach ($sk in @(Get-ChildItem -Path $npPath -ErrorAction SilentlyContinue)) {
+                    $lt = Get-WinOptRegSnapshot -Path $sk.PSPath -Name 'LastUsedTimeStart'
+                    if ($lt.Existed -and [long]$lt.Value -gt 0) { $npActive++ }
+                }
+            }
+            if ($npActive -ge 5) {
+                $adv.Add([PSCustomObject]@{ Id = 'ADV-26'; Severity = 'INFO'; Message = "$npActive desktop app(s) have accessed Windows Location Services. Review Settings > Privacy > Location or pass -OptIn OPT-PRV-04." })
+            }
+        }
+    } catch {}
+
+    # ADV-27: Pending Reboot & Stalled CBS Servicing (Excludes noisy PendingFileRenameOperations)
+    try {
+        $pReasons = @()
+        if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') { $pReasons += 'CBS RebootPending' }
+        if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') { $pReasons += 'WU RebootRequired' }
+        $pendXml = "$env:SystemRoot\WinSxS\pending.xml"
+        if (Test-Path -LiteralPath $pendXml) { $pReasons += 'WinSxS\pending.xml' }
+        if ($pReasons.Count -gt 0) {
+            $adv.Add([PSCustomObject]@{ Id = 'ADV-27'; Severity = 'INFO'; Message = "Pending Windows servicing/reboot detected ($($pReasons -join ', ')). Reboot soon to complete updates cleanly." })
+        }
+    } catch {}
+
+    # ADV-28: VSS / System Restore Shadow Storage Cap & Event Health (UInt64 safe for UNBOUNDED)
+    try {
+        if (Test-WinOptIsAdmin) {
+            $ssList = @(Get-CimInstance -ClassName 'Win32_ShadowStorage' -ErrorAction SilentlyContinue)
+            foreach ($ss in $ssList) {
+                if ($ss -and $null -ne $ss.MaxSpace) {
+                    $maxU64 = [uint64]$ss.MaxSpace
+                    if ($maxU64 -gt 0 -and $maxU64 -lt [uint64]3GB) {
+                        $gb = [math]::Round($maxU64 / 1GB, 2)
+                        $adv.Add([PSCustomObject]@{ Id = 'ADV-28'; Severity = 'WARN'; Message = "System Restore VSS max shadow storage is only $gb GB (<3 GB may cause Restore Points to fail silently)." })
+                        break
+                    }
+                }
+            }
+        }
+        $vssEvs = @(Get-WinEvent -LogName 'Application' -FilterXPath "*[System[TimeCreated[timediff(@SystemTime) <= 1209600000] and Provider[@Name='VSS'] and (EventID=8193 or EventID=12289 or EventID=12293)]]" -MaxEvents 20 -ErrorAction SilentlyContinue)
+        if ($vssEvs.Count -gt 0) {
+            $adv.Add([PSCustomObject]@{ Id = 'ADV-28'; Severity = 'WARN'; Message = "$($vssEvs.Count) VSS error event(s) in Application log (last 14 days). Check System Protection health." })
+        }
+    } catch {}
+
+    # ADV-29: 14-Day BSOD BugChecks & Stale MEMORY.DMP (>2 GB, >30d)
+    try {
+        $bsods = @(Get-WinEvent -LogName 'System' -FilterXPath "*[System[TimeCreated[timediff(@SystemTime) <= 1209600000] and Provider[@Name='Microsoft-Windows-WER-SystemErrorReporting'] and EventID=1001]]" -MaxEvents 10 -ErrorAction SilentlyContinue)
+        if ($bsods.Count -gt 0) {
+            $codes = @()
+            foreach ($b in $bsods) {
+                try {
+                    $x = [xml]$b.ToXml()
+                    $node = $x.Event.EventData.Data[0]
+                    $c = if ($node -is [System.Xml.XmlElement]) { $node.InnerText } else { [string]$node }
+                    if ($c) { $codes += $c.Split(' ')[0] }
+                } catch {}
+            }
+            $uniq = @($codes | Select-Object -Unique | Select-Object -First 3) -join ', '
+            $adv.Add([PSCustomObject]@{ Id = 'ADV-29'; Severity = 'WARN'; Message = "$($bsods.Count) BSOD BugCheck(s) in last 14 days$(if ($uniq) { " ($uniq)" }). Inspect C:\Windows\Minidump." })
+        }
+        $mdmp = Get-Item -LiteralPath "$env:SystemRoot\MEMORY.DMP" -ErrorAction SilentlyContinue
+        if ($mdmp -and $mdmp.Length -ge 2GB -and $mdmp.LastWriteTime -lt (Get-Date).AddDays(-30)) {
+            $gb = [math]::Round($mdmp.Length / 1GB, 1)
+            $adv.Add([PSCustomObject]@{ Id = 'ADV-29'; Severity = 'INFO'; Message = "Stale MEMORY.DMP ($gb GB, >30 days old) found in $env:SystemRoot. Tier 1 MNT-03 cleans dumps >30d." })
+        }
+    } catch {}
+
+    # ADV-30: NVMe/SSD SMART Health, Secondary SSD <15% Free & Storage Bus Resets
+    try {
+        $pDisks = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache -and $Env.Cache.PhysicalDisks) { $Env.Cache.PhysicalDisks } else { @(Get-PhysicalDisk -ErrorAction SilentlyContinue) }
+        if (Test-WinOptIsAdmin -and (Get-Command 'Get-StorageReliabilityCounter' -ErrorAction SilentlyContinue)) {
+            foreach ($pd in @($pDisks)) {
+                if (-not $pd) { continue }
+                if ($pd.HealthStatus -and $pd.HealthStatus -ne 'Healthy') {
+                    $adv.Add([PSCustomObject]@{ Id = 'ADV-30'; Severity = 'WARN'; Message = "Disk '$($pd.FriendlyName)' reports HealthStatus=$($pd.HealthStatus). Back up data immediately." })
+                }
+                $rc = Get-StorageReliabilityCounter -PhysicalDisk $pd -ErrorAction SilentlyContinue
+                if (-not $rc) { continue }
+                $wear = if ($rc.PSObject.Properties['Wear'] -and $null -ne $rc.Wear) { [int]$rc.Wear } else { -1 }
+                $temp = if ($rc.PSObject.Properties['Temperature'] -and $null -ne $rc.Temperature) { [int]$rc.Temperature } else { -1 }
+                $rErr = if ($rc.PSObject.Properties['ReadErrorsUncorrected'] -and $null -ne $rc.ReadErrorsUncorrected) { [long]$rc.ReadErrorsUncorrected } else { 0L }
+                $wErr = if ($rc.PSObject.Properties['WriteErrorsUncorrected'] -and $null -ne $rc.WriteErrorsUncorrected) { [long]$rc.WriteErrorsUncorrected } else { 0L }
+                if ($wear -ge 80 -and $wear -le 200) {
+                    $adv.Add([PSCustomObject]@{ Id = 'ADV-30'; Severity = 'WARN'; Message = "SSD '$($pd.FriendlyName)' wear level is at $wear% of rated endurance. Plan replacement/backup." })
+                }
+                if ($temp -ge 70 -and $temp -lt 125) {
+                    $adv.Add([PSCustomObject]@{ Id = 'ADV-30'; Severity = 'WARN'; Message = "SSD '$($pd.FriendlyName)' temperature is $temp C (>=70 C thermal throttling risk). Check heatsink/airflow." })
+                }
+                if (($rErr + $wErr) -gt 0) {
+                    $adv.Add([PSCustomObject]@{ Id = 'ADV-30'; Severity = 'WARN'; Message = "Disk '$($pd.FriendlyName)' reports $($rErr + $wErr) uncorrected read/write media error(s). Back up immediately." })
+                }
+            }
+        }
+        $sysLetter = $env:SystemDrive.TrimEnd(':')
+        $vols = @(Get-Volume -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Fixed' -and $_.Size -gt 0 -and ([string]$_.DriveLetter -ne $sysLetter) })
+        foreach ($v in $vols) {
+            $pct = [math]::Round(($v.SizeRemaining / $v.Size) * 100, 1)
+            if ($pct -lt 15) {
+                $adv.Add([PSCustomObject]@{ Id = 'ADV-30'; Severity = 'WARN'; Message = "Secondary volume $($v.DriveLetter): has only $pct% free space (<15% degrades SSD SLC cache & write longevity)." })
+            }
+        }
+        $stEvs = @(Get-WinEvent -LogName 'System' -FilterXPath "*[System[TimeCreated[timediff(@SystemTime) <= 1209600000] and ((Provider[@Name='Ntfs'] and EventID=55) or ((Provider[@Name='stornvme' or @Name='disk']) and (EventID=129 or EventID=153)))]]" -MaxEvents 20 -ErrorAction SilentlyContinue)
+        $ntfs55 = @($stEvs | Where-Object { $_.Id -eq 55 }).Count
+        $busRst = @($stEvs | Where-Object { $_.Id -in @(129, 153) }).Count
+        if ($ntfs55 -gt 0) { $adv.Add([PSCustomObject]@{ Id = 'ADV-30'; Severity = 'WARN'; Message = "$ntfs55 NTFS corruption event(s) (Event 55) in last 14 days. Run chkdsk /scan." }) }
+        if ($busRst -ge 2) { $adv.Add([PSCustomObject]@{ Id = 'ADV-30'; Severity = 'WARN'; Message = "$busRst storage bus reset/retry event(s) (129/153) in last 14 days. Check NVMe/SATA cable, firmware, or PCIe seating." }) }
+    } catch {}
+
+    # ADV-31: Win11 22H2+ NVMe DirectStorage / BypassIO Blocker Audit (Locale-Independent)
+    if ($Env.BuildNumber -ge 22621 -and $Env.NvmeCount -gt 0 -and (Test-WinOptIsAdmin)) {
+        try {
+            $bio = (& fsutil.exe bypassio state $env:SystemDrive 2>$null) -join "`n"
+            if ($bio -match '\b506\b') {
+                $drvMatch = [regex]::Matches($bio, '([a-zA-Z0-9_\-]+\.sys)') | ForEach-Object { $_.Groups[1].Value } | Where-Object { $_ -ne 'fvevol.sys' } | Select-Object -Unique
+                if ($drvMatch) {
+                    $adv.Add([PSCustomObject]@{ Id = 'ADV-31'; Severity = 'INFO'; Message = "DirectStorage BypassIO blocked on $env:SystemDrive (Status 506) by filter driver(s): $($drvMatch -join ', ')." })
+                }
+            }
+        } catch {}
+    }
+
+    # ADV-32: Fast Zero-DISM Bloat Heuristic (Windows.old, Stale StartComponentCleanup, Desktop hiberfil.sys)
+    try {
+        $winOld = Get-Item -LiteralPath "$env:SystemDrive\Windows.old" -Force -ErrorAction SilentlyContinue
+        if ($winOld -and $winOld.LastWriteTime -lt (Get-Date).AddDays(-10)) {
+            $adv.Add([PSCustomObject]@{ Id = 'ADV-32'; Severity = 'INFO'; Message = "Stale $env:SystemDrive\Windows.old (>10 days old) still present. Run Disk Cleanup > Previous Windows installations to reclaim GBs." })
+        }
+        $sccInfo = Get-ScheduledTaskInfo -TaskPath '\Microsoft\Windows\Servicing\' -TaskName 'StartComponentCleanup' -ErrorAction SilentlyContinue
+        if ($sccInfo -and $sccInfo.LastRunTime -and $sccInfo.LastRunTime.Year -gt 2000 -and $sccInfo.LastRunTime -lt (Get-Date).AddDays(-60)) {
+            $adv.Add([PSCustomObject]@{ Id = 'ADV-32'; Severity = 'INFO'; Message = "WinSxS StartComponentCleanup has not run in >60 days (last: $($sccInfo.LastRunTime.ToString('yyyy-MM-dd')))." })
+        }
+        if ($Env.IsDesktopNonS0ix) {
+            $hb = Get-WinOptRegSnapshot -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power' -Name 'HiberbootEnabled'
+            $hibFile = Get-Item -LiteralPath "$env:SystemDrive\hiberfil.sys" -Force -ErrorAction SilentlyContinue
+            if ($hibFile -and $hibFile.Length -ge 4GB -and $hb.Existed -and [int]$hb.Value -eq 0) {
+                $hGb = [math]::Round($hibFile.Length / 1GB, 1)
+                $adv.Add([PSCustomObject]@{ Id = 'ADV-32'; Severity = 'INFO'; Message = "Desktop hiberfil.sys uses $hGb GB while Fast Startup is off. If you do not use Hibernate, pass -OptIn OPT-07 to reclaim it." })
+            }
+        }
+    } catch {}
+
+    # ADV-33: Kernel Non-Paged Pool Leak Indicator (> Max(2 GB, 10% RAM))
+    try {
+        $memPerf = Get-CimInstance -ClassName 'Win32_PerfFormattedData_PerfOS_Memory' -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($memPerf -and $memPerf.PoolNonpagedBytes) {
+            $npBytes = [long]$memPerf.PoolNonpagedBytes
+            $thresh  = [long][math]::Max(2GB, [long]($Env.RamGb * 0.10 * 1GB))
+            if ($npBytes -gt $thresh) {
+                $npGb = [math]::Round($npBytes / 1GB, 2)
+                $adv.Add([PSCustomObject]@{ Id = 'ADV-33'; Severity = 'WARN'; Message = "High Kernel Non-Paged Pool ($npGb GB). Possible kernel driver memory leak (check Killer/RGB/AV drivers via poolmon)." })
+            }
+        }
+    } catch {}
+
+    # ADV-34: Read-Only BCD Timer Override Check (Never mutates BCD)
+    if ($Env.IsBareMetalX64 -and (Test-WinOptIsAdmin)) {
+        try {
+            $bcdOut = (& bcdedit.exe /enum '{current}' 2>$null) -join "`n"
+            $found = @()
+            foreach ($tok in @('useplatformclock','disabledynamictick','useplatformtick','tscsyncpolicy')) {
+                if ($bcdOut -match "(?im)^\s*$tok\s+") { $found += $tok }
+            }
+            if ($found.Count -gt 0) {
+                $adv.Add([PSCustomObject]@{ Id = 'ADV-34'; Severity = 'WARN'; Message = "Legacy BCD timer override(s) active ($($found -join ', ')). These often add DPC latency/stutter on modern Windows; reset via elevated BCD tool if unintended." })
+            }
+        } catch {}
+    }
+
+    # ADV-35: Vendor-Agnostic CPU Thermal / Firmware Throttling (Separate XPath + 5-Min Episode Dedup)
+    try {
+        $ev37 = @(Get-WinEvent -LogName 'System' -FilterXPath "*[System[TimeCreated[timediff(@SystemTime) <= 1209600000] and Provider[@Name='Microsoft-Windows-Kernel-Processor-Power'] and EventID=37]]" -MaxEvents 200 -ErrorAction SilentlyContinue)
+        if ($ev37.Count -gt 0) {
+            $sorted = $ev37 | Sort-Object TimeCreated
+            $episodes = 0
+            $lastEp = [datetime]::MinValue
+            foreach ($e in $sorted) {
+                if (($e.TimeCreated - $lastEp).TotalMinutes -ge 5) {
+                    $episodes++
+                    $lastEp = $e.TimeCreated
+                }
+            }
+            if ($episodes -ge 3) {
+                $adv.Add([PSCustomObject]@{ Id = 'ADV-35'; Severity = 'WARN'; Message = "CPU firmware/thermal throttling detected ($episodes distinct episode(s) of Kernel-Processor-Power 37 in 14 days). Check cooling/dust/paste." })
+            }
+        }
+    } catch {}
+
+    # ADV-36: Laptop Battery Cycle Count & OEM 80% Charge-Cap Guidance
+    if ($Env.IsLaptop -and -not $Env.IsVm) {
+        try {
+            $bCycle = $null
+            try { $bCycle = Get-CimInstance -Namespace 'root\WMI' -ClassName 'BatteryCycleCount' -ErrorAction SilentlyContinue | Select-Object -First 1 } catch {}
+            if ($bCycle -and $bCycle.PSObject.Properties['CycleCount'] -and [int]$bCycle.CycleCount -ge 300) {
+                $adv.Add([PSCustomObject]@{ Id = 'ADV-36'; Severity = 'INFO'; Message = "Laptop battery has $($bCycle.CycleCount) charge cycles (>=300). Expect gradual capacity wear." })
+            }
+            if ($Env.AcOnline) {
+                $bFull = Get-CimInstance -Namespace 'root\WMI' -ClassName 'BatteryFullChargedCapacity' -ErrorAction SilentlyContinue | Select-Object -First 1
+                $bStat = Get-CimInstance -Namespace 'root\WMI' -ClassName 'BatteryStatus' -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($bFull -and $bStat -and $bFull.FullChargedCapacity -gt 0 -and $bStat.RemainingCapacity -gt 0 -and $bStat.RemainingCapacity -le ($bFull.FullChargedCapacity * 1.15)) {
+                    $pct = ($bStat.RemainingCapacity / $bFull.FullChargedCapacity)
+                    if ($pct -ge 0.97) {
+                        $mfr = if ($Env.PSObject.Properties['Manufacturer']) { [string]$Env.Manufacturer } else { '' }
+                        $tool = switch -Regex ($mfr) {
+                            'Lenovo'       { 'Lenovo Vantage (Conservation Mode)' }
+                            'ASUS'         { 'MyASUS or G-Helper (80% Charge Limit)' }
+                            'Dell'         { 'Dell Power Manager / BIOS (Primarily AC Use)' }
+                            'HP|Hewlett'   { 'HP BIOS Battery Care Function (80%)' }
+                            'Acer'         { 'Acer Care Center (Battery Charge Limit)' }
+                            'MSI'          { 'MSI Center (Best for Battery 60-80%)' }
+                            'Avell|CLEVO|Tongfang' { 'OEM Control Center (FlexiCharger / 80% Cap)' }
+                            'Framework'    { 'Framework BIOS (Charge Limit 80%)' }
+                            default        { 'your OEM battery utility or BIOS (80% Charge Limit)' }
+                        }
+                        $adv.Add([PSCustomObject]@{ Id = 'ADV-36'; Severity = 'INFO'; Message = "Laptop is pinned at $([math]::Round($pct * 100))% on AC. Enable an 80% charge cap in $tool to double battery lifespan." })
+                    }
+                }
+            }
+        } catch {}
+    }
+
+    # ADV-37: S0ix Wake-Storm (506-Only >=80/7d) & Win11 DC Overlay Check on AC
+    if ($Env.IsLaptop -and $Env.IsS0ix) {
+        try {
+            $ev506 = @(Get-WinEvent -LogName 'System' -FilterXPath "*[System[TimeCreated[timediff(@SystemTime) <= 604800000] and Provider[@Name='Microsoft-Windows-Kernel-Power'] and EventID=506]]" -MaxEvents 100 -ErrorAction SilentlyContinue)
+            if ($ev506.Count -ge 80) {
+                $adv.Add([PSCustomObject]@{ Id = 'ADV-37'; Severity = 'WARN'; Message = "S0ix Modern Standby wake-storm detected ($($ev506.Count) standby entries in 7 days). Run 'powercfg /sleepstudy' or use -LaptopDc." })
+            }
+            if ($Env.IsWin11 -and $Env.IsBalancedPlan -and $Env.AcOnline) {
+                $dcOv = Get-WinOptRegSnapshot -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes' -Name 'ActiveOverlayDcPowerScheme'
+                if ($dcOv.Existed -and ([string]$dcOv.Value).ToLowerInvariant() -eq 'ded574b5-45a0-4f42-8737-46345c09c238') {
+                    $adv.Add([PSCustomObject]@{ Id = 'ADV-37'; Severity = 'INFO'; Message = 'Win11 DC battery Power Mode is set to Best Performance. Switch Power Mode to Best Power Efficiency while unplugged.' })
+                }
+            }
+        } catch {}
+    }
+
+    # ADV-38: Defender Tamper Protection & PUA Protection Posture (3rd-Party AV Aware)
+    try {
+        $thirdPartyAv = $false
+        $avs = @(Get-CimInstance -Namespace 'root\SecurityCenter2' -ClassName 'AntiVirusProduct' -ErrorAction SilentlyContinue)
+        foreach ($a in $avs) {
+            if ($a.displayName -and $a.displayName -notmatch 'Windows Defender|Microsoft Defender' -and (([int]$a.productState -band 0x1000) -ne 0)) {
+                $thirdPartyAv = $true
+            }
+        }
+        if (-not $thirdPartyAv -and (Get-Command 'Get-MpComputerStatus' -ErrorAction SilentlyContinue)) {
+            $mp = Get-MpComputerStatus -ErrorAction SilentlyContinue
+            if ($mp -and $mp.PSObject.Properties['IsTamperProtected'] -and (-not [bool]$mp.IsTamperProtected)) {
+                $adv.Add([PSCustomObject]@{ Id = 'ADV-38'; Severity = 'WARN'; Message = 'Microsoft Defender Tamper Protection is OFF. Enable in Windows Security > Virus & threat protection.' })
+            }
+            if (Get-Command 'Get-MpPreference' -ErrorAction SilentlyContinue) {
+                $pref = Get-MpPreference -ErrorAction SilentlyContinue
+                if ($pref -and $pref.PSObject.Properties['PUAProtection'] -and [int]$pref.PUAProtection -eq 0) {
+                    $adv.Add([PSCustomObject]@{ Id = 'ADV-38'; Severity = 'INFO'; Message = 'Defender PUA (adware/crapware) protection is OFF. Consider enabling in Windows Security > App & browser control.' })
+                }
+            }
+        }
+    } catch {}
+
+    # ADV-39: SmartScreen & Weakened UAC Posture (Strict $s.Existed Guards)
+    try {
+        $ss1 = Get-WinOptRegSnapshot -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer' -Name 'SmartScreenEnabled'
+        $ss2 = Get-WinOptRegSnapshot -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System' -Name 'EnableSmartScreen'
+        if (($ss1.Existed -and [string]$ss1.Value -eq 'Off') -or ($ss2.Existed -and $ss2.Type -eq 'DWord' -and [int]$ss2.Value -eq 0)) {
+            $adv.Add([PSCustomObject]@{ Id = 'ADV-39'; Severity = 'WARN'; Message = 'Windows SmartScreen is disabled. Re-enable in Windows Security > App & browser control.' })
+        }
+        $uacBase = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+        $cpa = Get-WinOptRegSnapshot -Path $uacBase -Name 'ConsentPromptBehaviorAdmin'
+        $psd = Get-WinOptRegSnapshot -Path $uacBase -Name 'PromptOnSecureDesktop'
+        if (($cpa.Existed -and $cpa.Type -eq 'DWord' -and [int]$cpa.Value -eq 0) -or ($psd.Existed -and $psd.Type -eq 'DWord' -and [int]$psd.Value -eq 0)) {
+            $adv.Add([PSCustomObject]@{ Id = 'ADV-39'; Severity = 'WARN'; Message = 'UAC prompt protection is weakened (silent elevation or non-secure desktop). Review User Account Control settings.' })
+        }
+    } catch {}
+
+    # ADV-40: BitLocker / Device Encryption Recovery Key Safety (CIM GetConversionStatus Method)
+    if (Test-WinOptIsAdmin) {
+        try {
+            $vol = Get-CimInstance -Namespace 'root\CIMV2\Security\MicrosoftVolumeEncryption' -ClassName 'Win32_EncryptableVolume' -ErrorAction SilentlyContinue |
+                Where-Object { $_.DriveLetter -eq $env:SystemDrive } | Select-Object -First 1
+            if ($vol) {
+                $csRes = Invoke-CimMethod -InputObject $vol -MethodName 'GetConversionStatus' -ErrorAction SilentlyContinue
+                $conv = if ($csRes -and $csRes.PSObject.Properties['ConversionStatus']) { [int]$csRes.ConversionStatus } else { 0 }
+                $prot = [int]$vol.ProtectionStatus
+                if ($conv -eq 1 -and $prot -eq 0) {
+                    $adv.Add([PSCustomObject]@{ Id = 'ADV-40'; Severity = 'WARN'; Message = "$env:SystemDrive is encrypted with BitLocker/Device Encryption suspended (ProtectionStatus=0). Back up your 48-digit recovery key before BIOS updates." })
+                } elseif ($prot -eq 1) {
+                    $adv.Add([PSCustomObject]@{ Id = 'ADV-40'; Severity = 'INFO'; Message = "BitLocker/Device Encryption is active on $env:SystemDrive. Verify your 48-digit recovery key is backed up at account.microsoft.com/devices/recoverykey." })
+                }
+            }
+        } catch {}
+    }
+
+    # ADV-41: Secure Boot & TPM 2.0 Readiness (Anti-Cheat & Win11 Baseline; requires Admin for Win32_Tpm)
+    if ($Env.IsBareMetalX64 -and (Test-WinOptIsAdmin)) {
+        try {
+            $sbOff = $false
+            if (Get-Command 'Confirm-SecureBootUEFI' -ErrorAction SilentlyContinue) {
+                try {
+                    if (-not (Confirm-SecureBootUEFI -ErrorAction Stop)) { $sbOff = $true }
+                } catch [System.PlatformNotSupportedException] { $sbOff = $true } catch {}
+            }
+            $tpmBad = $false
+            $tpm = Get-CimInstance -Namespace 'root\CIMV2\Security\MicrosoftTpm' -ClassName 'Win32_Tpm' -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $tpm -or (-not $tpm.IsEnabled_InitialValue) -or (-not $tpm.IsActivated_InitialValue) -or ($tpm.SpecVersion -notlike '2.0*')) {
+                $tpmBad = $true
+            }
+            if ($sbOff -or $tpmBad) {
+                $sev = if ($Env.IsWin11 -or $Env.AntiCheats.Count -gt 0) { 'WARN' } else { 'INFO' }
+                $parts = @()
+                if ($sbOff)  { $parts += 'Secure Boot OFF' }
+                if ($tpmBad) { $parts += 'TPM 2.0 inactive/absent' }
+                $adv.Add([PSCustomObject]@{ Id = 'ADV-41'; Severity = $sev; Message = "Platform security gap ($($parts -join ', ')). Required by Win11 and modern kernel anti-cheats (Vanguard/Javelin/Ricochet)." })
+            }
+        } catch {}
+    }
+
+    # ADV-42: LSA Protection (Wininit Event 12 Aware) & HVCI/VBS Awareness
+    if ($Env.IsBareMetalX64) {
+        try {
+            $pplSnap = Get-WinOptRegSnapshot -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' -Name 'RunAsPPL'
+            $pplRegOn = ($pplSnap.Existed -and $pplSnap.Type -eq 'DWord' -and [int]$pplSnap.Value -in @(1, 2))
+            $pplEvtOn = $false
+            if (-not $pplRegOn) {
+                $w12 = Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Wininit'; Id = 12 } -MaxEvents 1 -ErrorAction SilentlyContinue
+                if ($w12) { $pplEvtOn = $true }
+            }
+            if (-not $pplRegOn -and -not $pplEvtOn) {
+                $hint = if ($Env.BuildNumber -ge 22621) { ' Pass -OptIn OPT-SEC-05 to enable software-reversible LSA Protection.' } else { '' }
+                $adv.Add([PSCustomObject]@{ Id = 'ADV-42'; Severity = 'INFO'; Message = "LSA Protection (RunAsPPL) is not active.$hint" })
+            }
+            $dg = Get-CimInstance -Namespace 'root\Microsoft\Windows\DeviceGuard' -ClassName 'Win32_DeviceGuard' -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($null -ne $dg -and $dg.PSObject.Properties['SecurityServicesRunning']) {
+                $hvciRunning = (@($dg.SecurityServicesRunning) -contains 2)
+                if (-not $hvciRunning) {
+                    $adv.Add([PSCustomObject]@{ Id = 'ADV-42'; Severity = 'INFO'; Message = 'Memory Integrity (HVCI) is OFF. Keep OFF for max FPS on legacy drivers, or enable in Windows Security > Core Isolation for security/Vanguard compliance.' })
+                }
+            }
+        } catch {}
+    }
+
     return $adv.ToArray()
 }
 
@@ -4027,7 +5863,7 @@ function Show-WinOptExecutiveSummary {
 
     # Compact category breakdown
     Write-UiLine ("  $m$b" + 'CATEGORIES' + $rst)
-    $catOrder = @('CPU & Power','Stability','GPU & Display','Input & Audio','Memory & Storage','Maintenance','Network','Shell & UX','Privacy & AI','Edge Policies','Debloat (AppX)','Tasks & Services','Hardware Auto','Opt-In')
+    $catOrder = @('CPU & Power','Stability','GPU & Display','Input & Audio','Memory & Storage','Maintenance','Network','Shell & UX','Privacy & AI','Security Hygiene','Efficiency & Battery','Edge Policies','Debloat (AppX)','Tasks & Services','Hardware Auto','Opt-In')
     $chk = if ($script:UiVtEnabled) { [char]0x2713 } else { '+' }
     $dot = if ($script:UiVtEnabled) { [char]0x00B7 } else { '/' }
     foreach ($cat in $catOrder) {
@@ -4456,7 +6292,9 @@ function Invoke-WinOptMain {
                 if (-not [string]::IsNullOrWhiteSpace($tok)) { [void]$optSet.Add($tok.Trim()) }
             }
         }
-        if ($LaptopDc) { [void]$optSet.Add('OPT-DC') }
+        if ($LaptopDc) {
+            foreach ($dcId in @('OPT-EFF-01','OPT-EFF-02','OPT-EFF-04')) { [void]$optSet.Add($dcId) }
+        }
         $runTweaks = @($allTweaks | Where-Object {
             ($_.Tier -eq 'Tier1') -or ($_.Tier -eq 'Tier2A') -or ($AllOptIn) -or ($optSet.Contains($_.Id))
         })
