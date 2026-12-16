@@ -4,8 +4,6 @@
 
 **One-line, hardware-aware Windows 10 & 11 optimizer for low latency, stability, and background silence.**
 
-Zero external binaries · Plain-text auditable · Anti-cheat safe · 100% reversible
-
 [![Version](https://img.shields.io/badge/version-5.0.0-111827?style=flat-square)](https://github.com/patricklfds/trim)
 [![CI](https://img.shields.io/github/actions/workflow/status/patricklfds/trim/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/patricklfds/trim/actions/workflows/ci.yml)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0ea5e9?style=flat-square)](#quick-start)
