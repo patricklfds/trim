@@ -1812,13 +1812,6 @@ function Get-WinOptTier2Tweaks {
                         return @{ Eligible = $false; Reason = 'Locally shared printer detected' }
                     }
                 }
-                if (Get-Command 'Get-Printer' -ErrorAction SilentlyContinue) {
-                    $sp = Get-Service -Name 'Spooler' -ErrorAction SilentlyContinue
-                    if ($sp -and $sp.Status -eq 'Running') {
-                        $shared = @(Get-Printer -ErrorAction Stop | Where-Object { $_.Shared -eq $true })
-                        if ($shared.Count -gt 0) { return @{ Eligible = $false; Reason = 'Locally shared printer detected' } }
-                    }
-                }
             } catch {
                 return @{ Eligible = $false; Reason = 'Printer share check failed closed' }
             }
@@ -2120,7 +2113,23 @@ function Get-WinOptTier2Tweaks {
             $disBytes = [byte[]](3,0,0,0,0,0,0,0,0,0,0,0)
             foreach ($s in @($Before)) { Set-WinOptRegValue -Path $s.Path -Name $s.Name -Type 'Binary' -Value $disBytes }
         }
-        Verify = { return $true }
+        Verify = {
+            param($Env)
+            $runPath = Resolve-WinOptRegPath -Path 'HKCU*\Software\Microsoft\Windows\CurrentVersion\Run' -Env $Env
+            $appPath = Resolve-WinOptRegPath -Path 'HKCU*\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run' -Env $Env
+            $pat = '^(Steam|Discord|Spotify|EpicGamesLauncher|Battle\.net|EADesktop|Ubisoft\s*Connect|Overwolf|com\.overwolf\.)'
+            if (Test-Path $runPath) {
+                foreach ($vn in @((Get-Item $runPath -ErrorAction SilentlyContinue).GetValueNames())) {
+                    if ($vn -match $pat) {
+                        $s = Get-WinOptRegSnapshot -Path $appPath -Name $vn
+                        if (-not ($s.Existed -and $s.Type -eq 'Binary' -and $s.Value)) { return $false }
+                        $b = [Convert]::FromBase64String([string]$s.Value)
+                        if ($b.Length -eq 0 -or (($b[0] -band 1) -ne 1)) { return $false }
+                    }
+                }
+            }
+            return $true
+        }
         Revert = { param($Env, $Before) foreach ($s in @($Before)) { Restore-WinOptRegSnapshot -Snap $s } }
     })
 
@@ -2164,7 +2173,14 @@ function Get-WinOptTier2Tweaks {
             return @{ AlreadyOptimal = ($fixes.Count -eq 0); Before = $fixes; Reason = if ($fixes.Count -gt 0) { "Disable Flow Control on $($fixes.Count) PCIe Ethernet NIC(s)" } else { 'Flow Control already disabled' } }
         }
         Apply  = { param($Env, $Before) foreach ($f in @($Before)) { Set-NetAdapterAdvancedProperty -Name $f.Name -RegistryKeyword '*FlowControl' -RegistryValue '0' -ErrorAction SilentlyContinue } }
-        Verify = { return $true }
+        Verify = {
+            param($Env)
+            foreach ($n in @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and $_.PnPDeviceID -match '^PCI\\VEN_' -and $_.MediaType -notmatch '802\.11' -and $_.Name -notmatch 'Wi-Fi|Wireless|WLAN' })) {
+                $p = Get-NetAdapterAdvancedProperty -Name $n.Name -RegistryKeyword '*FlowControl' -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($p -and [string]$p.RegistryValue -ne '0') { return $false }
+            }
+            return $true
+        }
         Revert = { param($Env, $Before) foreach ($f in @($Before)) { Set-NetAdapterAdvancedProperty -Name $f.Name -RegistryKeyword '*FlowControl' -RegistryValue $f.OldVal -ErrorAction SilentlyContinue } }
     })
 
@@ -2371,7 +2387,18 @@ function Get-WinOptTier2Tweaks {
             param($Env, $Before)
             foreach ($s in @($Before)) { Set-WinOptRegValue -Path $s.Path -Name $s.Name -Type 'DWord' -Value 1 }
         }
-        Verify = { return $true }
+        Verify = {
+            param($Env)
+            $uCh = Resolve-WinOptRegPath -Path 'HKCU*\Software\Google\Chrome' -Env $Env
+            if ((Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe') -or (Test-Path $uCh)) {
+                if (-not (Test-WinOptRegEqual -Snap (Get-WinOptRegSnapshot -Path 'HKLM:\SOFTWARE\Policies\Google\Chrome\Recommended' -Name 'HighEfficiencyModeEnabled') -Type 'DWord' -Expected 1)) { return $false }
+            }
+            $uBr = Resolve-WinOptRegPath -Path 'HKCU*\Software\BraveSoftware\Brave-Browser' -Env $Env
+            if ((Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\brave.exe') -or (Test-Path $uBr)) {
+                if (-not (Test-WinOptRegEqual -Snap (Get-WinOptRegSnapshot -Path 'HKLM:\SOFTWARE\Policies\BraveSoftware\Brave\Recommended' -Name 'HighEfficiencyModeEnabled') -Type 'DWord' -Expected 1)) { return $false }
+            }
+            return $true
+        }
         Revert = { param($Env, $Before) foreach ($s in @($Before)) { Restore-WinOptRegSnapshot -Snap $s } }
     })
 

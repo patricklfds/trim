@@ -557,7 +557,7 @@ function Get-WinOptTier1Tweaks {
             if (-not $ws -or $ws.Status -ne 'Running') {
                 return @{ AlreadyOptimal = $true; Before = @(); Reason = 'WSearch not running (skipped safely)' }
             }
-            $roots = @(Get-TrimDiscoveredGameRoots)
+            $roots = @(Get-TrimDiscoveredGameRoots -Env $Env)
             if ($roots.Count -eq 0) {
                 return @{ AlreadyOptimal = $true; Before = @(); Reason = 'No game libraries detected' }
             }
@@ -571,15 +571,16 @@ function Get-WinOptTier1Tweaks {
                 Reason         = if ($toExclude.Count -gt 0) { "Exclude $($toExclude.Count) game library folder(s) from WSearch" } else { "$($roots.Count) game library folder(s) already excluded" }
             }
         }
-        Apply  = { param($Env, $Before) foreach ($r in $Before) { [TrimSearchCom]::AddExclusion($r) } }
+        Apply  = { param($Env, $Before) foreach ($r in @($Before)) { [TrimSearchCom]::AddExclusion($r) } }
         Verify = {
-            $roots = @(Get-TrimDiscoveredGameRoots)
+            param($Env)
+            $roots = @(Get-TrimDiscoveredGameRoots -Env $Env)
             foreach ($r in $roots) {
                 try { if (-not [TrimSearchCom]::IsExcluded($r)) { return $false } } catch { return $false }
             }
             return $true
         }
-        Revert = { param($Env, $Before) foreach ($r in $Before) { try { [TrimSearchCom]::RemoveExclusion($r) } catch {} } }
+        Revert = { param($Env, $Before) foreach ($r in @($Before)) { try { [TrimSearchCom]::RemoveExclusion($r) } catch {} } }
     })
 
     # STR-07 (v3.0): Repair disabled ScheduledDefrag / defragsvc on SSD/NVMe so periodic ReTrim stays active
@@ -708,11 +709,11 @@ function Get-WinOptTier1Tweaks {
         Predicate = { param($Env) if ($Env.IsRdpActive) { @{ Eligible = $false; Reason = 'Skipped during active RDP/SSH session' } } else { @{ Eligible = $true; Reason = 'OK' } } }
         Detect = {
             param($Env)
-            $wifi = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) {
-                @($Env.Cache.UpNics | Where-Object { $_.PhysicalMediaType -match '802\.11|Wireless' -or $_.MediaType -match '802\.11' })
+            $wifi = @(if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) {
+                $Env.Cache.UpNics | Where-Object { $_.PhysicalMediaType -match '802\.11|Wireless' -or $_.MediaType -match '802\.11' }
             } else {
-                @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and ($_.PhysicalMediaType -match '802\.11|Wireless' -or $_.MediaType -match '802\.11') })
-            }
+                Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and ($_.PhysicalMediaType -match '802\.11|Wireless' -or $_.MediaType -match '802\.11') }
+            })
             if ($wifi.Count -eq 0) { return @{ AlreadyOptimal = $true; Before = @(); Reason = 'No active Wi-Fi adapter' } }
             $toFix = @()
             foreach ($w in $wifi) {
@@ -725,7 +726,7 @@ function Get-WinOptTier1Tweaks {
         }
         Apply = {
             param($Env, $Before)
-            foreach ($w in $Before) {
+            foreach ($w in @($Before)) {
                 if ($w.IPv4) {
                     try { Disable-NetAdapterRsc -Name $w.Name -IPv4 -ErrorAction Stop } catch {}
                 }
@@ -735,11 +736,12 @@ function Get-WinOptTier1Tweaks {
             }
         }
         Verify = {
-            $wifi = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) {
-                @($Env.Cache.UpNics | Where-Object { $_.PhysicalMediaType -match '802\.11|Wireless' -or $_.MediaType -match '802\.11' })
+            param($Env)
+            $wifi = @(if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) {
+                $Env.Cache.UpNics | Where-Object { $_.PhysicalMediaType -match '802\.11|Wireless' -or $_.MediaType -match '802\.11' }
             } else {
-                @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and ($_.PhysicalMediaType -match '802\.11|Wireless' -or $_.MediaType -match '802\.11') })
-            }
+                Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and ($_.PhysicalMediaType -match '802\.11|Wireless' -or $_.MediaType -match '802\.11') }
+            })
             foreach ($w in $wifi) {
                 $rsc = Get-NetAdapterRsc -Name $w.Name -ErrorAction SilentlyContinue
                 if ($rsc -and $rsc.IPv4Enabled) { return $false }
@@ -748,7 +750,7 @@ function Get-WinOptTier1Tweaks {
         }
         Revert = {
             param($Env, $Before)
-            foreach ($w in $Before) {
+            foreach ($w in @($Before)) {
                 if ($w.IPv4) { Enable-NetAdapterRsc -Name $w.Name -IPv4 -ErrorAction SilentlyContinue }
                 if ($w.IPv6) { Enable-NetAdapterRsc -Name $w.Name -IPv6 -ErrorAction SilentlyContinue }
             }
@@ -765,11 +767,11 @@ function Get-WinOptTier1Tweaks {
         Predicate = { param($Env) if ($Env.IsRdpActive) { @{ Eligible = $false; Reason = 'Skipped during active RDP/SSH session' } } else { @{ Eligible = $true; Reason = 'OK' } } }
         Detect = {
             param($Env)
-            $eth = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) {
-                @($Env.Cache.UpNics | Where-Object { $_.PhysicalMediaType -notmatch '802\.11|Wireless' -and $_.MediaType -notmatch '802\.11' })
+            $eth = @(if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) {
+                $Env.Cache.UpNics | Where-Object { $_.PhysicalMediaType -notmatch '802\.11|Wireless' -and $_.MediaType -notmatch '802\.11' }
             } else {
-                @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and $_.PhysicalMediaType -notmatch '802\.11|Wireless' -and $_.MediaType -notmatch '802\.11' })
-            }
+                Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and $_.PhysicalMediaType -notmatch '802\.11|Wireless' -and $_.MediaType -notmatch '802\.11' }
+            })
             if ($eth.Count -eq 0) { return @{ AlreadyOptimal = $true; Before = @(); Reason = 'No active Ethernet adapter' } }
             $keywords = @('*EEE','EEE','AdvancedEEE','EEELinkAdvertisement','GreenEthernet','EnableGreenEthernet','PowerSavingMode','ULPMode','GigabitLite','GigaLite','AutoDisableGigabit','DMACoalescing')
             $changes = @()
@@ -788,18 +790,19 @@ function Get-WinOptTier1Tweaks {
         Apply = {
             param($Env, $Before)
             $touched = [System.Collections.Generic.HashSet[string]]::new()
-            foreach ($c in $Before) {
+            foreach ($c in @($Before)) {
                 Set-NetAdapterAdvancedProperty -Name $c.Adapter -RegistryKeyword $c.Keyword -RegistryValue '0' -NoRestart -ErrorAction SilentlyContinue
                 [void]$touched.Add($c.Adapter)
             }
             foreach ($a in $touched) { Restart-NetAdapter -Name $a -ErrorAction SilentlyContinue }
         }
         Verify = {
-            $eth = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) {
-                @($Env.Cache.UpNics | Where-Object { $_.PhysicalMediaType -notmatch '802\.11|Wireless' -and $_.MediaType -notmatch '802\.11' })
+            param($Env)
+            $eth = @(if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) {
+                $Env.Cache.UpNics | Where-Object { $_.PhysicalMediaType -notmatch '802\.11|Wireless' -and $_.MediaType -notmatch '802\.11' }
             } else {
-                @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and $_.PhysicalMediaType -notmatch '802\.11|Wireless' -and $_.MediaType -notmatch '802\.11' })
-            }
+                Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and $_.PhysicalMediaType -notmatch '802\.11|Wireless' -and $_.MediaType -notmatch '802\.11' }
+            })
             $keywords = @('*EEE','EEE','AdvancedEEE','EEELinkAdvertisement','GreenEthernet','EnableGreenEthernet','PowerSavingMode','ULPMode','GigabitLite','GigaLite','AutoDisableGigabit','DMACoalescing')
             foreach ($n in $eth) {
                 foreach ($p in (Get-NetAdapterAdvancedProperty -Name $n.Name -ErrorAction SilentlyContinue | Where-Object { $keywords -contains $_.RegistryKeyword })) {
@@ -813,7 +816,7 @@ function Get-WinOptTier1Tweaks {
         Revert = {
             param($Env, $Before)
             $touched = [System.Collections.Generic.HashSet[string]]::new()
-            foreach ($c in $Before) {
+            foreach ($c in @($Before)) {
                 Set-NetAdapterAdvancedProperty -Name $c.Adapter -RegistryKeyword $c.Keyword -RegistryValue $c.BeforeVal -NoRestart -ErrorAction SilentlyContinue
                 [void]$touched.Add($c.Adapter)
             }
@@ -1695,10 +1698,12 @@ function Get-WinOptTier1Tweaks {
                 "$env:SystemRoot\SoftwareDistribution\DeliveryOptimization\Cache",
                 "$env:SystemRoot\ServiceProfiles\NetworkService\AppData\Local\Microsoft\Windows\DeliveryOptimization\Cache"
             )) {
-                if (Test-Path -LiteralPath $doDir) {
-                    $m = Get-ChildItem -LiteralPath $doDir -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum
-                    if ($m -and $m.Sum) { $doBytes += [long]$m.Sum }
-                }
+                try {
+                    if (Test-Path -LiteralPath $doDir) {
+                        $m = Get-ChildItem -LiteralPath $doDir -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum
+                        if ($m -and $m.Sum) { $doBytes += [long]$m.Sum }
+                    }
+                } catch {}
             }
             $dumpDirs = @("$env:SystemRoot\Minidump")
             $userProfile = $env:USERPROFILE
@@ -1756,15 +1761,22 @@ function Get-WinOptTier1Tweaks {
         Predicate = $null
         Detect = {
             param($Env)
+            $s = Get-WinOptRegSnapshot -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters' -Name 'SMB1'
+            # Fast-path (<1ms): if SMB1=0 or absent on Win10 22H2+/Win11 without mrxsmb10, skip slow SmbShare CDXML load
+            if ($s.Existed -and $s.Type -eq 'DWord' -and [int]$s.Value -eq 0) {
+                return @{ AlreadyOptimal = $true; Before = @{ Mode = 'Reg'; Snap = $s }; Reason = 'SMBv1 Server disabled (registry)' }
+            }
+            if ((-not $s.Existed) -and (-not (Test-Path 'HKLM:\SYSTEM\CurrentControlSet\Services\mrxsmb10'))) {
+                return @{ AlreadyOptimal = $true; Before = @{ Mode = 'Reg'; Snap = $s }; Reason = 'SMBv1 Server absent' }
+            }
             $cfg = $null
-            if (Get-Command 'Get-SmbServerConfiguration' -ErrorAction SilentlyContinue) {
+            if ((Test-WinOptIsAdmin) -and (Get-Command 'Get-SmbServerConfiguration' -ErrorAction SilentlyContinue)) {
                 try { $cfg = Get-SmbServerConfiguration -ErrorAction SilentlyContinue } catch {}
             }
             if ($null -ne $cfg) {
                 $opt = (-not [bool]$cfg.EnableSMB1Protocol)
                 return @{ AlreadyOptimal = $opt; Before = @{ Mode = 'Cim'; WasEnabled = [bool]$cfg.EnableSMB1Protocol }; Reason = if ($opt) { 'SMBv1 Server already disabled' } else { 'Disable inbound SMBv1 Server' } }
             }
-            $s = Get-WinOptRegSnapshot -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters' -Name 'SMB1'
             $bad = ($s.Existed -and $s.Type -eq 'DWord' -and [int]$s.Value -eq 1)
             return @{ AlreadyOptimal = (-not $bad); Before = @{ Mode = 'Reg'; Snap = $s }; Reason = if ($bad) { 'Disable SMBv1 Server registry key' } else { 'SMBv1 Server disabled/absent' } }
         }
@@ -2189,12 +2201,14 @@ function Test-TrimSafeGameRoot {
 }
 
 function Get-TrimDiscoveredGameRoots {
+    param([object]$Env = $null)
     $found = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 
-    # 1. Steam libraryfolders.vdf (registry SteamPath + default locations)
+    # 1. Steam libraryfolders.vdf (OTS-safe UserHiveRoot SteamPath + default locations)
     $steamVdfs = [System.Collections.Generic.List[string]]::new()
     try {
-        $regSteam = (Get-ItemProperty 'HKCU:\Software\Valve\Steam' -Name 'SteamPath' -ErrorAction SilentlyContinue).SteamPath
+        $steamRegPath = if ($Env -and $Env.PSObject.Properties['UserHiveRoot']) { "$($Env.UserHiveRoot)\Software\Valve\Steam" } else { 'HKCU:\Software\Valve\Steam' }
+        $regSteam = (Get-ItemProperty $steamRegPath -Name 'SteamPath' -ErrorAction SilentlyContinue).SteamPath
         if ($regSteam) { $steamVdfs.Add((Join-Path ($regSteam -replace '/', '\') 'steamapps\libraryfolders.vdf')) }
     } catch {}
     $steamVdfs.Add("${env:ProgramFiles(x86)}\Steam\steamapps\libraryfolders.vdf")

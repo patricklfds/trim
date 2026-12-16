@@ -593,7 +593,7 @@ function Invoke-WinOptMain {
             $drift = Invoke-WinOptDriftCheck -AllTweaks $allTweaks -Env $envInfo
             $sw.Stop()
             if (-not $drift.HasManifest) {
-                Write-UiPhaseDone -Label 'No previous trim manifest found (run trim.cmd first)' -ElapsedMs $sw.ElapsedMilliseconds -Status 'WARN'
+                Write-UiPhaseDone -Label 'No previous trim manifest found (run trim first)' -ElapsedMs $sw.ElapsedMilliseconds -Status 'WARN'
                 return 0
             }
             $dCnt = $drift.Drifted.Count
