@@ -367,9 +367,12 @@ function Invoke-WinOptRevertAll {
             $results += [PSCustomObject]@{ Id = $id; Name = $t.Name; Status = 'REVERT_WARN'; Reason = $_.Exception.Message }
         }
     }
-    # Clear manifest.json on revert so --check does not report false drift
+    # Clear manifest.json & bench-baseline.json on revert so --check / --bench start fresh
     if (Test-Path $script:WinOptManifest) {
         Remove-Item -Path $script:WinOptManifest -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path $script:WinOptBenchBase) {
+        Remove-Item -Path $script:WinOptBenchBase -Force -ErrorAction SilentlyContinue
     }
     return $results
 }

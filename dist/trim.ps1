@@ -22,12 +22,13 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-$script:WinOptVersion     = '5.0.0'
+$script:WinOptVersion     = '5.1.0'
 $script:WinOptRootDir     = Join-Path $env:ProgramData 'trim'
 $script:WinOptSnapDir     = Join-Path $script:WinOptRootDir 'snapshots'
 $script:WinOptReportDir   = Join-Path $script:WinOptRootDir 'reports'
 $script:WinOptBaseline    = Join-Path $script:WinOptSnapDir 'baseline-initial.json'
 $script:WinOptManifest    = Join-Path $script:WinOptSnapDir 'manifest.json'
+$script:WinOptBenchBase   = Join-Path $script:WinOptSnapDir 'bench-baseline.json'
 $script:WinOptJournal     = Join-Path $script:WinOptSnapDir 'journal.jsonl'
 $script:WinOptSrSentinel  = Join-Path $script:WinOptSnapDir 'pending-sr-throttle.json'
 $script:WinOptLatestRpt   = Join-Path $script:WinOptReportDir 'latest.txt'
@@ -243,6 +244,19 @@ public static class WinOptNative {
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool GetLogicalProcessorInformationEx(int RelationshipType, IntPtr Buffer, ref uint ReturnedLength);
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi)]
+    public struct DISPLAY_DEVICE {
+        public int cb;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string DeviceName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceString;
+        public int StateFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceID;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceKey;
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Ansi)]
+    public static extern bool EnumDisplayDevices(string lpDevice, uint iDevNum, ref DISPLAY_DEVICE lpDisplayDevice, uint dwFlags);
+
     [DllImport("user32.dll", CharSet = CharSet.Ansi)]
     public static extern bool EnumDisplaySettings(string lpszDeviceName, int iModeNum, ref DEVMODE lpDevMode);
 
@@ -327,12 +341,46 @@ public static class WinOptNative {
         var dm = new DEVMODE();
         dm.dmSize = (short)Marshal.SizeOf(dm);
         int cur = -1;
-        if (EnumDisplaySettings(null, -1, ref dm)) cur = dm.dmDisplayFrequency;
+        int curW = 0, curH = 0;
+        if (EnumDisplaySettings(null, -1, ref dm)) {
+            cur = dm.dmDisplayFrequency;
+            curW = dm.dmPelsWidth;
+            curH = dm.dmPelsHeight;
+        }
         int max = 0;
         for (int i = 0; EnumDisplaySettings(null, i, ref dm); i++) {
+            if (curW > 0 && curH > 0 && (dm.dmPelsWidth != curW || dm.dmPelsHeight != curH)) continue;
             if (dm.dmDisplayFrequency > max) max = dm.dmDisplayFrequency;
         }
         return new int[] { cur, max };
+    }
+
+    public static string[] GetAllDisplayRefreshRates() {
+        var results = new List<string>();
+        var dd = new DISPLAY_DEVICE();
+        dd.cb = Marshal.SizeOf(dd);
+        for (uint d = 0; EnumDisplayDevices(null, d, ref dd, 0); d++) {
+            // 0x1 = DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, 0x4 = DISPLAY_DEVICE_PRIMARY_DEVICE
+            if ((dd.StateFlags & 0x1) != 0) {
+                bool isPrimary = (dd.StateFlags & 0x4) != 0;
+                var dm = new DEVMODE();
+                dm.dmSize = (short)Marshal.SizeOf(dm);
+                if (EnumDisplaySettings(dd.DeviceName, -1, ref dm)) {
+                    int cur = dm.dmDisplayFrequency;
+                    int curW = dm.dmPelsWidth;
+                    int curH = dm.dmPelsHeight;
+                    int max = cur;
+                    for (int m = 0; EnumDisplaySettings(dd.DeviceName, m, ref dm); m++) {
+                        if (dm.dmPelsWidth == curW && dm.dmPelsHeight == curH && dm.dmDisplayFrequency > max) {
+                            max = dm.dmDisplayFrequency;
+                        }
+                    }
+                    results.Add(dd.DeviceName + "|" + curW + "|" + curH + "|" + cur + "|" + max + "|" + (isPrimary ? "1" : "0"));
+                }
+            }
+            dd.cb = Marshal.SizeOf(dd);
+        }
+        return results.ToArray();
     }
 
     public static bool SetMouseAccel(bool enable) {
@@ -1093,9 +1141,12 @@ function Invoke-WinOptRevertAll {
             $results += [PSCustomObject]@{ Id = $id; Name = $t.Name; Status = 'REVERT_WARN'; Reason = $_.Exception.Message }
         }
     }
-    # Clear manifest.json on revert so --check does not report false drift
+    # Clear manifest.json & bench-baseline.json on revert so --check / --bench start fresh
     if (Test-Path $script:WinOptManifest) {
         Remove-Item -Path $script:WinOptManifest -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path $script:WinOptBenchBase) {
+        Remove-Item -Path $script:WinOptBenchBase -Force -ErrorAction SilentlyContinue
     }
     return $results
 }
@@ -6096,11 +6147,26 @@ function Get-WinOptAdvisories {
         } catch {}
     }
 
-    # ADV-04: High-refresh monitor stuck at <=60 Hz
+    # ADV-04 (v5.1 upgraded): Per-display refresh rate audit (exact current-res match) + mixed-Hz multi-monitor check
     try {
-        $hz = [WinOptNative]::GetPrimaryDisplayHz()
-        if ($hz[0] -gt 0 -and $hz[0] -le 60 -and $hz[1] -ge 100) {
-            $adv.Add([PSCustomObject]@{ Id = 'ADV-04'; Severity = 'WARN'; Message = "Primary display running at $($hz[0]) Hz but supports $($hz[1]) Hz. Raise refresh rate in Display Settings." })
+        $displays = @([WinOptNative]::GetAllDisplayRefreshRates())
+        $activeHzList = @()
+        foreach ($row in $displays) {
+            $p = $row -split '\|'
+            if ($p.Count -lt 6) { continue }
+            $devName = $p[0]; $w = [int]$p[1]; $h = [int]$p[2]; $curHz = [int]$p[3]; $maxHz = [int]$p[4]; $isPri = ($p[5] -eq '1')
+            if ($curHz -gt 0) { $activeHzList += $curHz }
+            if ($curHz -gt 0 -and $curHz -le 60 -and $maxHz -ge 100) {
+                $lbl = if ($isPri) { "Primary display ($devName)" } else { "Secondary display ($devName)" }
+                $adv.Add([PSCustomObject]@{ Id = 'ADV-04'; Severity = 'WARN'; Message = "$lbl running at $curHz Hz but supports $maxHz Hz at ${w}x${h}. Raise refresh rate in Display Settings." })
+            }
+        }
+        if ($activeHzList.Count -ge 2) {
+            $minH = ($activeHzList | Measure-Object -Minimum).Minimum
+            $maxH = ($activeHzList | Measure-Object -Maximum).Maximum
+            if (($maxH - $minH) -ge 60 -and $minH -le 60) {
+                $adv.Add([PSCustomObject]@{ Id = 'ADV-04'; Severity = 'INFO'; Message = "Mixed refresh-rate multi-monitor setup (${minH} Hz + ${maxH} Hz). Keep GPU hardware-accelerated video/OBS previews off the ${minH} Hz screen if frame-pacing stutters." })
+            }
         }
     } catch {}
 
@@ -6180,7 +6246,7 @@ function Get-WinOptAdvisories {
         $adv.Add([PSCustomObject]@{ Id = 'ADV-12'; Severity = 'WARN'; Message = 'Duplicate GameInput Service detected alongside native Win11 GameInputSvc (known stutter/crash source).' })
     }
 
-    # ADV-15: NVIDIA Thermal / Power Throttling (via nvidia-smi CSV, 0 P/Invoke)
+    # ADV-15 (v5.1 upgraded): NVIDIA (nvidia-smi) + Non-NVIDIA (AMD/Intel GPU resets & ACPI thermal zone) audit
     if ($Env.HasNvidia) {
         $nvSmi = Get-Command 'nvidia-smi.exe' -ErrorAction SilentlyContinue
         if ($nvSmi) {
@@ -6192,6 +6258,25 @@ function Get-WinOptAdvisories {
                 }
             } catch {}
         }
+    } else {
+        try {
+            $gpuEvs = @(Get-WinEvent -LogName 'System' -FilterXPath "*[System[TimeCreated[timediff(@SystemTime) <= 1209600000] and (Level>=1 and Level<=3) and (Provider[@Name='amdwddmg'] or Provider[@Name='amdkmdag'] or Provider[@Name='igfx'] or Provider[@Name='igfxn'])]]" -MaxEvents 15 -ErrorAction SilentlyContinue)
+            if ($gpuEvs.Count -gt 0) {
+                $adv.Add([PSCustomObject]@{ Id = 'ADV-15'; Severity = 'WARN'; Message = "$($gpuEvs.Count) AMD/Intel GPU driver error/reset event(s) in last 14 days. Check GPU thermals, power delivery, or driver version." })
+            }
+            if (Test-WinOptIsAdmin) {
+                $tz = @(Get-CimInstance -Namespace 'root\WMI' -ClassName 'MSAcpi_ThermalZoneTemperature' -ErrorAction SilentlyContinue)
+                foreach ($z in $tz) {
+                    if ($z -and $z.CurrentTemperature) {
+                        $c = [math]::Round((([double]$z.CurrentTemperature / 10.0) - 273.15), 1)
+                        if ($c -ge 88.0 -and $c -lt 125.0) {
+                            $adv.Add([PSCustomObject]@{ Id = 'ADV-15'; Severity = 'WARN'; Message = "Elevated ACPI chassis/SoC thermal zone detected ($c C). Check cooling/fans/thermal paste." })
+                            break
+                        }
+                    }
+                }
+            }
+        } catch {}
     }
 
     # ADV-16: Language-Neutral Per-Core DPC Latency Triage
@@ -7029,6 +7114,7 @@ function Get-WinOptBenchmark {
 
     # Boot duration from Event ID 100 (tagged Cold vs FastBoot)
     $bootInfo = 'Unavailable'
+    $bootSec = $null
     try {
         $ev = Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-Diagnostics-Performance/Operational'; Id = 100 } -MaxEvents 1 -ErrorAction Stop
         [xml]$xml = $ev.ToXml()
@@ -7036,6 +7122,7 @@ function Get-WinOptBenchmark {
         foreach ($d in $xml.Event.EventData.Data) { $data[$d.Name] = $d.'#text' }
         if ($data.ContainsKey('BootTime')) {
             $sec = [math]::Round(([double]$data['BootTime'] / 1000.0), 1)
+            $bootSec = $sec
             $mode = if ($data['IsFastBoot'] -eq 'true') { 'FastBoot' } else { 'ColdBoot' }
             $bootInfo = "${sec}s ($mode)"
         }
@@ -7043,6 +7130,8 @@ function Get-WinOptBenchmark {
 
     # Local default gateway RTT & RFC-3550 jitter (zero external HTTP, 2-timeout abort)
     $netInfo = 'Skipped (offline)'
+    $gwAvgMs = $null
+    $gwJitMs = $null
     if (-not $SkipPing) {
         try {
             $gw = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric | Select-Object -First 1).NextHop
@@ -7065,6 +7154,8 @@ function Get-WinOptBenchmark {
                     $jitSum = 0.0
                     for ($k = 1; $k -lt $rtts.Count; $k++) { $jitSum += [math]::Abs($rtts[$k] - $rtts[$k - 1]) }
                     $jit = [math]::Round(($jitSum / ($rtts.Count - 1)), 2)
+                    $gwAvgMs = $avg
+                    $gwJitMs = $jit
                     $netInfo = "Gateway $gw avg ${avg}ms, jitter ${jit}ms"
                     if ($jit -ge 3.0) { $netInfo += ' (elevated jitter — check Wi-Fi interference or router SQM/CAKE)' }
                 } else {
@@ -7078,6 +7169,7 @@ function Get-WinOptBenchmark {
 
     # Zero-binary raw UDP/53 DNS RTT comparison (Active DNS vs Cloudflare / Google / Quad9)
     $dnsInfo = 'Skipped (offline)'
+    $activeDnsMs = $null
     if (-not $SkipPing) {
         try {
             $activeDns = $null
@@ -7093,7 +7185,10 @@ function Get-WinOptBenchmark {
             $parts = @()
             foreach ($lbl in $probes.Keys) {
                 $ms = Measure-WinOptDnsUdpRtt -ServerIp $probes[$lbl]
-                if ($null -ne $ms) { $parts += "${lbl} ${ms}ms" }
+                if ($null -ne $ms) {
+                    if ($lbl.StartsWith('Active(')) { $activeDnsMs = $ms }
+                    $parts += "${lbl} ${ms}ms"
+                }
             }
             $dnsInfo = if ($parts.Count -gt 0) { $parts -join ' | ' } else { 'UDP/53 blocked or unreachable' }
         } catch {
@@ -7102,14 +7197,44 @@ function Get-WinOptBenchmark {
     }
 
     return [PSCustomObject]@{
-        Processes   = $procCount
-        Threads     = $threadCount
-        Handles     = $handleCount
-        MemoryText  = "$usedGb / $totalGb GB"
-        BootText    = $bootInfo
-        GatewayText = $netInfo
-        DnsText     = $dnsInfo
+        CapturedAt      = (Get-Date).ToString('o')
+        Processes       = $procCount
+        Threads         = $threadCount
+        Handles         = $handleCount
+        UsedRamGb       = $usedGb
+        TotalRamGb      = $totalGb
+        BootSec         = $bootSec
+        GatewayAvgMs    = $gwAvgMs
+        GatewayJitterMs = $gwJitMs
+        ActiveDnsMs     = $activeDnsMs
+        MemoryText      = "$usedGb / $totalGb GB"
+        BootText        = $bootInfo
+        GatewayText     = $netInfo
+        DnsText         = $dnsInfo
     }
+}
+
+function Get-WinOptActionableAdvisories {
+    param([array]$Advisories, [hashtable[]]$AllTweaks, [object]$Env)
+    $tweakById = @{}
+    foreach ($t in @($AllTweaks)) { $tweakById[$t.Id] = $t }
+    $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $list = [System.Collections.Generic.List[object]]::new()
+    foreach ($a in @($Advisories)) {
+        if (-not $a -or -not $a.Message) { continue }
+        $matches = [regex]::Matches([string]$a.Message, '-OptIn\s+([A-Z0-9\-]+)')
+        foreach ($m in $matches) {
+            $id = $m.Groups[1].Value
+            if ($seen.Contains($id) -or -not $tweakById.ContainsKey($id)) { continue }
+            $tw = $tweakById[$id]
+            $probe = Invoke-WinOptTweak -Tweak $tw -Env $Env -IsDryRun:$true
+            if ($probe.Status -eq 'WOULD_APPLY') {
+                [void]$seen.Add($id)
+                $list.Add([PSCustomObject]@{ AdvisoryId = $a.Id; TweakId = $id; Tweak = $tw; Name = $tw.Name; Reason = $probe.Reason })
+            }
+        }
+    }
+    return $list.ToArray()
 }
 
 # ===========================================================================
@@ -7490,21 +7615,28 @@ function Invoke-WinOptPreFlightPrompt {
 }
 
 function Invoke-WinOptInteractiveFooter {
-    param([string]$ReceiptText, [array]$Advisories = @(), [switch]$IsDryRun)
+    param([string]$ReceiptText, [array]$Advisories = @(), [hashtable[]]$AllTweaks = @(), [object]$Env = $null, [switch]$IsDryRun)
     if ($Yes -or (-not $script:UiInteractive)) { return }
     $b   = Get-UiStyle 'Bold'
     $w   = Get-UiStyle 'White'
     $t   = Get-UiStyle 'Text'
     $m   = Get-UiStyle 'Muted'
+    $grn = Get-UiStyle 'Green'
     $acc = Get-UiStyle 'Accent'
     $amb = Get-UiStyle 'Amber'
     $rst = Get-UiStyle 'Reset'
 
+    $actionable = @()
+    if (-not $IsDryRun -and $Advisories.Count -gt 0 -and $AllTweaks.Count -gt 0 -and $null -ne $Env) {
+        try { $actionable = @(Get-WinOptActionableAdvisories -Advisories $Advisories -AllTweaks $AllTweaks -Env $Env) } catch { $actionable = @() }
+    }
+
     Write-UiLine ''
     $advHint  = if ($Advisories.Count -gt 0) { "   $b$w[A]$rst ${m}Advisories$rst" } else { '' }
+    $fixHint  = if ($actionable.Count -gt 0) { "   $b$grn[F]$rst ${m}Fix $($actionable.Count) advisory opt-in(s)$rst" } else { '' }
     $openHint = if (-not $IsDryRun) { "   $b$w[O]$rst ${m}Open report$rst" } else { '' }
     $rebHint  = if (-not $IsDryRun) { "   $b$w[R]$rst ${m}Reboot now$rst" } else { '' }
-    Write-UiLine ("  $b$w[L]$rst ${m}Full log$rst$advHint$openHint$rebHint   $b$w[Q]$rst ${m}Exit$rst")
+    Write-UiLine ("  $b$w[L]$rst ${m}Full log$rst$advHint$fixHint$openHint$rebHint   $b$w[Q]$rst ${m}Exit$rst")
 
     while ($true) {
         $key = [Console]::ReadKey($true)
@@ -7517,7 +7649,34 @@ function Invoke-WinOptInteractiveFooter {
                         $ac = if ($a.Severity -eq 'WARN') { $amb } else { $acc }
                         Write-UiLine ("  $ac[$($a.Id)/$($a.Severity)]$rst $t$($a.Message)$rst")
                     }
-                    Write-UiLine ("`n  $b$w[L]$rst ${m}Full log$rst$openHint$rebHint   $b$w[Q]$rst ${m}Exit$rst")
+                    Write-UiLine ("`n  $b$w[L]$rst ${m}Full log$rst$fixHint$openHint$rebHint   $b$w[Q]$rst ${m}Exit$rst")
+                }
+            }
+            'F' {
+                if ($actionable.Count -gt 0 -and -not $IsDryRun) {
+                    Write-UiLine ''
+                    Write-UiLine ("  $m$b" + 'ACTIONABLE ADVISORY OPT-INS (100% REVERSIBLE)' + $rst)
+                    foreach ($item in $actionable) {
+                        Write-UiLine ("    $acc[$($item.AdvisoryId) -> $($item.TweakId)]$rst $t$($item.Name)$rst")
+                    }
+                    Write-UiLine ("`n  $grn" + "Apply these $($actionable.Count) recommended opt-in(s) now? [Y/N]" + $rst)
+                    $c = [Console]::ReadKey($true)
+                    if ($c.Key -eq 'Y') {
+                        $fixRes = @()
+                        foreach ($item in $actionable) {
+                            $r = Invoke-WinOptTweak -Tweak $item.Tweak -Env $Env -IsDryRun:$false
+                            $fixRes += $r
+                            $stCol = if ($r.Status -eq 'APPLIED_VERIFIED') { $grn } else { $amb }
+                            Write-UiLine ("    $stCol[$($r.Id)] $($r.Status)$rst ${m}($($r.Reason))$rst")
+                        }
+                        Save-WinOptManifest -Env $Env -Results $fixRes
+                        $actionable = @()
+                        $fixHint = ''
+                        Write-UiLine ("  ${grn}Applied advisory opt-ins cleanly.$rst")
+                    } else {
+                        Write-UiLine ("  ${m}Cancelled.$rst")
+                    }
+                    Write-UiLine ("`n  $b$w[L]$rst ${m}Full log$rst$advHint$openHint$rebHint   $b$w[Q]$rst ${m}Exit$rst")
                 }
             }
             'L' {
@@ -7687,11 +7846,11 @@ function Invoke-WinOptMain {
 
         if ($Bench) {
             $sw.Restart()
-            Write-UiPhaseStart 'Collecting local system telemetry & gateway jitter...'
+            Write-UiPhaseStart 'Collecting local system telemetry & DNS RTT...'
             $b = Get-WinOptBenchmark -SkipPing:$Offline
             $sw.Stop()
             Write-UiPhaseDone -Label 'Local benchmark complete' -ElapsedMs $sw.ElapsedMilliseconds
-            $m = Get-UiStyle 'Muted'; $t = Get-UiStyle 'Text'; $rst = Get-UiStyle 'Reset'
+            $m = Get-UiStyle 'Muted'; $t = Get-UiStyle 'Text'; $grn = Get-UiStyle 'Green'; $bSt = Get-UiStyle 'Bold'; $rst = Get-UiStyle 'Reset'
             Write-UiLine ''
             Write-UiLine ("  ${m}processes  $rst$t$($b.Processes) procs / $($b.Threads) threads / $($b.Handles) handles$rst")
             Write-UiLine ("  ${m}memory     $rst$t$($b.MemoryText)$rst")
@@ -7699,6 +7858,33 @@ function Invoke-WinOptMain {
             Write-UiLine ("  ${m}network    $rst$t$($b.GatewayText)$rst")
             if ($b.PSObject.Properties['DnsText'] -and $b.DnsText) {
                 Write-UiLine ("  ${m}dns rtt    $rst$t$($b.DnsText)$rst")
+            }
+            $prevBench = Read-WinOptJsonSafe -Path $script:WinOptBenchBase
+            if ($null -ne $prevBench) {
+                Write-UiLine ''
+                $ts = if ($prevBench.PSObject.Properties['CapturedAt'] -and $prevBench.CapturedAt) { ([datetime]$prevBench.CapturedAt).ToString('yyyy-MM-dd HH:mm') } else { 'baseline' }
+                Write-UiLine ("  $m$bSt" + "BEFORE vs. NOW  (baseline: $ts)" + $rst)
+                $rows = @(
+                    @{ L='Processes';      Old=$prevBench.Processes;       New=$b.Processes;       U='';   Dec=0 },
+                    @{ L='Threads';        Old=$prevBench.Threads;         New=$b.Threads;         U='';   Dec=0 },
+                    @{ L='Used RAM';       Old=$prevBench.UsedRamGb;       New=$b.UsedRamGb;       U=' GB'; Dec=2 },
+                    @{ L='Last Boot';      Old=$prevBench.BootSec;         New=$b.BootSec;         U=' s';  Dec=1 },
+                    @{ L='Gateway Jitter'; Old=$prevBench.GatewayJitterMs; New=$b.GatewayJitterMs; U=' ms'; Dec=2 },
+                    @{ L='Active DNS RTT'; Old=$prevBench.ActiveDnsMs;     New=$b.ActiveDnsMs;     U=' ms'; Dec=1 }
+                )
+                foreach ($row in $rows) {
+                    if ($null -eq $row.Old -or $null -eq $row.New) { continue }
+                    $d = [math]::Round(([double]$row.New - [double]$row.Old), $row.Dec)
+                    $sign = if ($d -gt 0) { '+' } else { '' }
+                    $col = if ($d -lt 0) { $grn } else { $m }
+                    Write-UiLine ("    {0,-16} {1,-12} -> {2,-12} {3}{4}{5}{6}" -f $row.L, "$($row.Old)$($row.U)", "$($row.New)$($row.U)", $col, "$sign$d$($row.U)", $rst, '')
+                }
+            } elseif (Test-WinOptIsAdmin) {
+                try {
+                    Initialize-WinOptStorage
+                    Save-WinOptJsonAtomic -Path $script:WinOptBenchBase -Data $b
+                    Write-UiLine ("`n  ${m}Saved pre-trim benchmark baseline. Re-run trim -Bench after optimizing & rebooting to see Before/After deltas.$rst")
+                } catch {}
             }
             Write-UiLine ''
             return 0
@@ -7777,11 +7963,14 @@ function Invoke-WinOptMain {
         $sw.Stop()
         Write-UiPhaseDone -Label 'Pre-flight health baseline' -ElapsedMs $sw.ElapsedMilliseconds
 
-        # Phase 3: Restore Point
+        # Phase 3: Restore Point + First-Touch Before/After Benchmark Baseline
         $rpRes = [PSCustomObject]@{ Created = $false; Reason = 'Dry-run' }
         $sw.Restart()
         if (-not $DryRun) {
             Initialize-WinOptStorage
+            if (-not (Test-Path $script:WinOptBenchBase)) {
+                try { Save-WinOptJsonAtomic -Path $script:WinOptBenchBase -Data (Get-WinOptBenchmark -SkipPing:$Offline) } catch {}
+            }
             Write-UiPhaseStart 'Creating pre-flight System Restore Point...'
             $rpRes = New-WinOptRestorePoint -Skip:$SkipRestorePoint
             $sw.Stop()
@@ -7832,7 +8021,7 @@ function Invoke-WinOptMain {
         }
 
         Show-WinOptExecutiveSummary -Env $envInfo -Results $results.ToArray() -HealthChecks $healthDelta -Advisories $advisories -TotalMs $totalSw.ElapsedMilliseconds -Delta $deltaObj -IsDryRun:$DryRun
-        Invoke-WinOptInteractiveFooter -ReceiptText $receipt -Advisories $advisories -IsDryRun:$DryRun
+        Invoke-WinOptInteractiveFooter -ReceiptText $receipt -Advisories $advisories -AllTweaks $allTweaks -Env $envInfo -IsDryRun:$DryRun
         return 0
     } catch {
         Restore-WinOptCursor

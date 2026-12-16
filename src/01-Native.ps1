@@ -116,6 +116,19 @@ public static class WinOptNative {
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool GetLogicalProcessorInformationEx(int RelationshipType, IntPtr Buffer, ref uint ReturnedLength);
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi)]
+    public struct DISPLAY_DEVICE {
+        public int cb;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string DeviceName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceString;
+        public int StateFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceID;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceKey;
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Ansi)]
+    public static extern bool EnumDisplayDevices(string lpDevice, uint iDevNum, ref DISPLAY_DEVICE lpDisplayDevice, uint dwFlags);
+
     [DllImport("user32.dll", CharSet = CharSet.Ansi)]
     public static extern bool EnumDisplaySettings(string lpszDeviceName, int iModeNum, ref DEVMODE lpDevMode);
 
@@ -200,12 +213,46 @@ public static class WinOptNative {
         var dm = new DEVMODE();
         dm.dmSize = (short)Marshal.SizeOf(dm);
         int cur = -1;
-        if (EnumDisplaySettings(null, -1, ref dm)) cur = dm.dmDisplayFrequency;
+        int curW = 0, curH = 0;
+        if (EnumDisplaySettings(null, -1, ref dm)) {
+            cur = dm.dmDisplayFrequency;
+            curW = dm.dmPelsWidth;
+            curH = dm.dmPelsHeight;
+        }
         int max = 0;
         for (int i = 0; EnumDisplaySettings(null, i, ref dm); i++) {
+            if (curW > 0 && curH > 0 && (dm.dmPelsWidth != curW || dm.dmPelsHeight != curH)) continue;
             if (dm.dmDisplayFrequency > max) max = dm.dmDisplayFrequency;
         }
         return new int[] { cur, max };
+    }
+
+    public static string[] GetAllDisplayRefreshRates() {
+        var results = new List<string>();
+        var dd = new DISPLAY_DEVICE();
+        dd.cb = Marshal.SizeOf(dd);
+        for (uint d = 0; EnumDisplayDevices(null, d, ref dd, 0); d++) {
+            // 0x1 = DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, 0x4 = DISPLAY_DEVICE_PRIMARY_DEVICE
+            if ((dd.StateFlags & 0x1) != 0) {
+                bool isPrimary = (dd.StateFlags & 0x4) != 0;
+                var dm = new DEVMODE();
+                dm.dmSize = (short)Marshal.SizeOf(dm);
+                if (EnumDisplaySettings(dd.DeviceName, -1, ref dm)) {
+                    int cur = dm.dmDisplayFrequency;
+                    int curW = dm.dmPelsWidth;
+                    int curH = dm.dmPelsHeight;
+                    int max = cur;
+                    for (int m = 0; EnumDisplaySettings(dd.DeviceName, m, ref dm); m++) {
+                        if (dm.dmPelsWidth == curW && dm.dmPelsHeight == curH && dm.dmDisplayFrequency > max) {
+                            max = dm.dmDisplayFrequency;
+                        }
+                    }
+                    results.Add(dd.DeviceName + "|" + curW + "|" + curH + "|" + cur + "|" + max + "|" + (isPrimary ? "1" : "0"));
+                }
+            }
+            dd.cb = Marshal.SizeOf(dd);
+        }
+        return results.ToArray();
     }
 
     public static bool SetMouseAccel(bool enable) {

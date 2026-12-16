@@ -373,21 +373,28 @@ function Invoke-WinOptPreFlightPrompt {
 }
 
 function Invoke-WinOptInteractiveFooter {
-    param([string]$ReceiptText, [array]$Advisories = @(), [switch]$IsDryRun)
+    param([string]$ReceiptText, [array]$Advisories = @(), [hashtable[]]$AllTweaks = @(), [object]$Env = $null, [switch]$IsDryRun)
     if ($Yes -or (-not $script:UiInteractive)) { return }
     $b   = Get-UiStyle 'Bold'
     $w   = Get-UiStyle 'White'
     $t   = Get-UiStyle 'Text'
     $m   = Get-UiStyle 'Muted'
+    $grn = Get-UiStyle 'Green'
     $acc = Get-UiStyle 'Accent'
     $amb = Get-UiStyle 'Amber'
     $rst = Get-UiStyle 'Reset'
 
+    $actionable = @()
+    if (-not $IsDryRun -and $Advisories.Count -gt 0 -and $AllTweaks.Count -gt 0 -and $null -ne $Env) {
+        try { $actionable = @(Get-WinOptActionableAdvisories -Advisories $Advisories -AllTweaks $AllTweaks -Env $Env) } catch { $actionable = @() }
+    }
+
     Write-UiLine ''
     $advHint  = if ($Advisories.Count -gt 0) { "   $b$w[A]$rst ${m}Advisories$rst" } else { '' }
+    $fixHint  = if ($actionable.Count -gt 0) { "   $b$grn[F]$rst ${m}Fix $($actionable.Count) advisory opt-in(s)$rst" } else { '' }
     $openHint = if (-not $IsDryRun) { "   $b$w[O]$rst ${m}Open report$rst" } else { '' }
     $rebHint  = if (-not $IsDryRun) { "   $b$w[R]$rst ${m}Reboot now$rst" } else { '' }
-    Write-UiLine ("  $b$w[L]$rst ${m}Full log$rst$advHint$openHint$rebHint   $b$w[Q]$rst ${m}Exit$rst")
+    Write-UiLine ("  $b$w[L]$rst ${m}Full log$rst$advHint$fixHint$openHint$rebHint   $b$w[Q]$rst ${m}Exit$rst")
 
     while ($true) {
         $key = [Console]::ReadKey($true)
@@ -400,7 +407,34 @@ function Invoke-WinOptInteractiveFooter {
                         $ac = if ($a.Severity -eq 'WARN') { $amb } else { $acc }
                         Write-UiLine ("  $ac[$($a.Id)/$($a.Severity)]$rst $t$($a.Message)$rst")
                     }
-                    Write-UiLine ("`n  $b$w[L]$rst ${m}Full log$rst$openHint$rebHint   $b$w[Q]$rst ${m}Exit$rst")
+                    Write-UiLine ("`n  $b$w[L]$rst ${m}Full log$rst$fixHint$openHint$rebHint   $b$w[Q]$rst ${m}Exit$rst")
+                }
+            }
+            'F' {
+                if ($actionable.Count -gt 0 -and -not $IsDryRun) {
+                    Write-UiLine ''
+                    Write-UiLine ("  $m$b" + 'ACTIONABLE ADVISORY OPT-INS (100% REVERSIBLE)' + $rst)
+                    foreach ($item in $actionable) {
+                        Write-UiLine ("    $acc[$($item.AdvisoryId) -> $($item.TweakId)]$rst $t$($item.Name)$rst")
+                    }
+                    Write-UiLine ("`n  $grn" + "Apply these $($actionable.Count) recommended opt-in(s) now? [Y/N]" + $rst)
+                    $c = [Console]::ReadKey($true)
+                    if ($c.Key -eq 'Y') {
+                        $fixRes = @()
+                        foreach ($item in $actionable) {
+                            $r = Invoke-WinOptTweak -Tweak $item.Tweak -Env $Env -IsDryRun:$false
+                            $fixRes += $r
+                            $stCol = if ($r.Status -eq 'APPLIED_VERIFIED') { $grn } else { $amb }
+                            Write-UiLine ("    $stCol[$($r.Id)] $($r.Status)$rst ${m}($($r.Reason))$rst")
+                        }
+                        Save-WinOptManifest -Env $Env -Results $fixRes
+                        $actionable = @()
+                        $fixHint = ''
+                        Write-UiLine ("  ${grn}Applied advisory opt-ins cleanly.$rst")
+                    } else {
+                        Write-UiLine ("  ${m}Cancelled.$rst")
+                    }
+                    Write-UiLine ("`n  $b$w[L]$rst ${m}Full log$rst$advHint$openHint$rebHint   $b$w[Q]$rst ${m}Exit$rst")
                 }
             }
             'L' {
@@ -570,11 +604,11 @@ function Invoke-WinOptMain {
 
         if ($Bench) {
             $sw.Restart()
-            Write-UiPhaseStart 'Collecting local system telemetry & gateway jitter...'
+            Write-UiPhaseStart 'Collecting local system telemetry & DNS RTT...'
             $b = Get-WinOptBenchmark -SkipPing:$Offline
             $sw.Stop()
             Write-UiPhaseDone -Label 'Local benchmark complete' -ElapsedMs $sw.ElapsedMilliseconds
-            $m = Get-UiStyle 'Muted'; $t = Get-UiStyle 'Text'; $rst = Get-UiStyle 'Reset'
+            $m = Get-UiStyle 'Muted'; $t = Get-UiStyle 'Text'; $grn = Get-UiStyle 'Green'; $bSt = Get-UiStyle 'Bold'; $rst = Get-UiStyle 'Reset'
             Write-UiLine ''
             Write-UiLine ("  ${m}processes  $rst$t$($b.Processes) procs / $($b.Threads) threads / $($b.Handles) handles$rst")
             Write-UiLine ("  ${m}memory     $rst$t$($b.MemoryText)$rst")
@@ -582,6 +616,33 @@ function Invoke-WinOptMain {
             Write-UiLine ("  ${m}network    $rst$t$($b.GatewayText)$rst")
             if ($b.PSObject.Properties['DnsText'] -and $b.DnsText) {
                 Write-UiLine ("  ${m}dns rtt    $rst$t$($b.DnsText)$rst")
+            }
+            $prevBench = Read-WinOptJsonSafe -Path $script:WinOptBenchBase
+            if ($null -ne $prevBench) {
+                Write-UiLine ''
+                $ts = if ($prevBench.PSObject.Properties['CapturedAt'] -and $prevBench.CapturedAt) { ([datetime]$prevBench.CapturedAt).ToString('yyyy-MM-dd HH:mm') } else { 'baseline' }
+                Write-UiLine ("  $m$bSt" + "BEFORE vs. NOW  (baseline: $ts)" + $rst)
+                $rows = @(
+                    @{ L='Processes';      Old=$prevBench.Processes;       New=$b.Processes;       U='';   Dec=0 },
+                    @{ L='Threads';        Old=$prevBench.Threads;         New=$b.Threads;         U='';   Dec=0 },
+                    @{ L='Used RAM';       Old=$prevBench.UsedRamGb;       New=$b.UsedRamGb;       U=' GB'; Dec=2 },
+                    @{ L='Last Boot';      Old=$prevBench.BootSec;         New=$b.BootSec;         U=' s';  Dec=1 },
+                    @{ L='Gateway Jitter'; Old=$prevBench.GatewayJitterMs; New=$b.GatewayJitterMs; U=' ms'; Dec=2 },
+                    @{ L='Active DNS RTT'; Old=$prevBench.ActiveDnsMs;     New=$b.ActiveDnsMs;     U=' ms'; Dec=1 }
+                )
+                foreach ($row in $rows) {
+                    if ($null -eq $row.Old -or $null -eq $row.New) { continue }
+                    $d = [math]::Round(([double]$row.New - [double]$row.Old), $row.Dec)
+                    $sign = if ($d -gt 0) { '+' } else { '' }
+                    $col = if ($d -lt 0) { $grn } else { $m }
+                    Write-UiLine ("    {0,-16} {1,-12} -> {2,-12} {3}{4}{5}{6}" -f $row.L, "$($row.Old)$($row.U)", "$($row.New)$($row.U)", $col, "$sign$d$($row.U)", $rst, '')
+                }
+            } elseif (Test-WinOptIsAdmin) {
+                try {
+                    Initialize-WinOptStorage
+                    Save-WinOptJsonAtomic -Path $script:WinOptBenchBase -Data $b
+                    Write-UiLine ("`n  ${m}Saved pre-trim benchmark baseline. Re-run trim -Bench after optimizing & rebooting to see Before/After deltas.$rst")
+                } catch {}
             }
             Write-UiLine ''
             return 0
@@ -660,11 +721,14 @@ function Invoke-WinOptMain {
         $sw.Stop()
         Write-UiPhaseDone -Label 'Pre-flight health baseline' -ElapsedMs $sw.ElapsedMilliseconds
 
-        # Phase 3: Restore Point
+        # Phase 3: Restore Point + First-Touch Before/After Benchmark Baseline
         $rpRes = [PSCustomObject]@{ Created = $false; Reason = 'Dry-run' }
         $sw.Restart()
         if (-not $DryRun) {
             Initialize-WinOptStorage
+            if (-not (Test-Path $script:WinOptBenchBase)) {
+                try { Save-WinOptJsonAtomic -Path $script:WinOptBenchBase -Data (Get-WinOptBenchmark -SkipPing:$Offline) } catch {}
+            }
             Write-UiPhaseStart 'Creating pre-flight System Restore Point...'
             $rpRes = New-WinOptRestorePoint -Skip:$SkipRestorePoint
             $sw.Stop()
@@ -715,7 +779,7 @@ function Invoke-WinOptMain {
         }
 
         Show-WinOptExecutiveSummary -Env $envInfo -Results $results.ToArray() -HealthChecks $healthDelta -Advisories $advisories -TotalMs $totalSw.ElapsedMilliseconds -Delta $deltaObj -IsDryRun:$DryRun
-        Invoke-WinOptInteractiveFooter -ReceiptText $receipt -Advisories $advisories -IsDryRun:$DryRun
+        Invoke-WinOptInteractiveFooter -ReceiptText $receipt -Advisories $advisories -AllTweaks $allTweaks -Env $envInfo -IsDryRun:$DryRun
         return 0
     } catch {
         Restore-WinOptCursor

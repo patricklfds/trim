@@ -5,7 +5,7 @@
 **Hardware-aware Windows 10 & 11 tuning engine for performance, privacy, stability, security hygiene, and diagnostics.**
 
 [![CI](https://img.shields.io/github/actions/workflow/status/patricklfds/trim/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/patricklfds/trim/actions)
-[![Version](https://img.shields.io/badge/version-5.0.0-111827?style=flat-square)](https://github.com/patricklfds/trim)
+[![Version](https://img.shields.io/badge/version-5.1.0-111827?style=flat-square)](https://github.com/patricklfds/trim)
 [![Platform](https://img.shields.io/badge/Windows-10%20%7C%2011-0ea5e9?style=flat-square)](#quick-start)
 [![License: MIT](https://img.shields.io/badge/license-MIT-4b5563?style=flat-square)](LICENSE)
 
@@ -26,7 +26,7 @@ irm https://raw.githubusercontent.com/patricklfds/trim/main/dist/trim.ps1 | iex
 `trim` probes your CPU, GPU, storage, power topology, and anti-cheats first, then **pauses before writing anything**:
 
 ```text
-  trim  v5.0.0                                                     [ LIVE ]
+  trim  v5.1.0                                                     [ LIVE ]
   --------------------------------------------------------------------------
   system     Windows 11 Home (26300) / 12th Gen Intel Core i7-12700H (14C Hybrid)
   hardware   31.7 GB RAM / S0ix Laptop (AC) / vgc protected
@@ -74,7 +74,7 @@ Most Windows optimizers either apply blind desktop hacks to laptops and hybrid C
 - **System Stability & Self-Healing:** Disables Fast Startup (keeping Hibernate intact), WPBT, Fault Tolerant Heap (`FTH`), and ARSO. Automatically repairs damage left by bad third-party scripts: disabled Pagefile, `MemoryCompression` on `<=16 GB` rigs, `ClearPageFileAtShutdown`, harmful kernel memory myths (`DisablePagingExecutive`, `LargeSystemCache`), disabled `AutoRestartShell`, GPU `TdrLevel`, BSOD dump locks, NTFS online self-healing, `StartComponentCleanup`, `VSS`/`swprv`, `MMCSS`, NCSI Active Probing, NIC RSS/Checksum offloads, undersized `MouseDataQueueSize`, and Dual-CCD X3D `amd3dvcacheSvc`.
 - **Safe Security Hygiene:** CIS Level 1 removable-media AutoRun/AutoPlay block, PrintNightmare admin-only driver install, inbound Print Spooler Remote RPC block (when zero printers are shared), WDigest cleartext block, inbound SMBv1 Server off, SMB null-session & `NoLMHash` hardening, WinRM Basic auth off, Mark-of-the-Web repair, Lock Screen Camera off (keeping Windows Hello), and anonymous SAM restriction. Zero FPS or UX penalty.
 - **Storage Longevity & Laptop Efficiency:** COM-based Windows Search exclusions for Steam, Epic, Riot, and Xbox game libraries, SSD TRIM & `ScheduledDefrag` repair, NTFS LastAccess, non-system 8.3 names, SSD-only `ReadyBoot` ETW disable, Delivery Optimization P2P off (Home & Pro), safe Temp/WER/DO cache, stale crash dump (>30d), and signature-verified unpacked `C:\NVIDIA` & `C:\AMD` (>14d) cleanup, Explorer SMB/NAS freeze fix (`NoRemoteRecursiveEvents`), and zero-tradeoff S0ix Disconnected Standby ("backpack oven" fix).
-- **54 Read-Only Diagnostics (`ADV-01`..`ADV-54`):** Zero-write detection for stock JEDEC RAM (XMP/EXPO off), single-channel RAM, ReBAR off, monitor stuck at `<=60 Hz`, NVMe/SSD SMART wear/temp/errors, primary & secondary DirectStorage BypassIO blockers, 14-day WHEA/TDR/KP41/BugCheck/NTFS-55/USB-reset triage, CPU Event 37 & NVIDIA thermal throttling, slow-boot culprits (Event 100–103), OEM/RGB DPC bloatware, BIOS age + Intel 13th/14th Gen `0x12F` microcode, battery wear/cycles + OEM 80% charge-cap guidance, S0ix wake-storms, Audio APOs & sample rates, VPN SMHNR DNS leaks, and Defender/SmartScreen/BitLocker/Secure Boot/TPM 2.0/LSA/HVCI posture.
+- **54 Read-Only Diagnostics (`ADV-01`..`ADV-54`), Before/After `--bench` Delta & `[F]` Quick-Fix:** Zero-write detection for stock JEDEC RAM (XMP/EXPO off), single-channel RAM, ReBAR off, per-display refresh rates & mixed-Hz multi-monitor setups, NVMe/SSD SMART wear/temp/errors, primary & secondary DirectStorage BypassIO blockers, 14-day WHEA/TDR/KP41/BugCheck/NTFS-55/USB-reset triage, CPU Event 37 + NVIDIA/AMD/Intel GPU thermal & reset audits, slow-boot culprits (Event 100-103), OEM/RGB DPC bloatware, BIOS age + Intel 13th/14th Gen `0x12F` microcode, battery wear/cycles + OEM 80% charge-cap guidance, S0ix wake-storms, Audio APOs & sample rates, VPN SMHNR DNS leaks, and Defender/SmartScreen/BitLocker/Secure Boot/TPM 2.0/LSA/HVCI posture. Auto-saves a pre-trim benchmark baseline for Before/After `--bench` diffs and offers `[F]` in the interactive footer to apply matched advisory opt-ins in one step.
 
 ---
 
@@ -145,7 +145,7 @@ The following are **permanently excluded** by design and enforced by automated G
 # Compile src/00..07*.ps1 -> dist/trim.ps1 and run Gate 1 AST, encoding, safety & AMSI lints
 .\build.ps1
 
-# Run all 62 unit, sandbox rollback, and 7-fixture mock-hardware matrix tests
+# Run all 65 unit, sandbox rollback, and 7-fixture mock-hardware matrix tests
 .\tests\Run-Tests.ps1
 ```
 
@@ -155,7 +155,7 @@ The following are **permanently excluded** by design and enforced by automated G
 - `src/`: Modular PowerShell 5.1 source (`00-Header.ps1` through `07-UI-And-Main.ps1`)
 - `dist/trim.ps1`: Compiled single-file release artifact (UTF-8 no-BOM, CRLF)
 - `build.ps1`: Bundler + Gate 1 AST, encoding, safety-boundary & AMSI lints
-- `tests/Run-Tests.ps1`: Gate 2 & 3 automated unit, sandbox rollback & 7-fixture hardware matrix tests (62 assertions)
+- `tests/Run-Tests.ps1`: Gate 2 & 3 automated unit, sandbox rollback & 7-fixture hardware matrix tests (65 assertions)
 - `.github/workflows/ci.yml`: Automated 4-gate Windows CI workflow
 - `research/`: Full v1-v5 engineering research, tweak catalogs, and adversarial QA audits
 

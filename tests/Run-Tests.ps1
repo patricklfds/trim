@@ -229,6 +229,14 @@ Assert-True 'v5.0: HW-ETH-02/03 skipped on VM/RDP' ((-not (Test-Predicate 'HW-ET
 Assert-True 'v5.0: OPT-NET-09 (RX/TX rings) demoted to Tier2B & OPT-UX-01 Win11-only' (($byId['OPT-NET-09'].Tier -eq 'Tier2B') -and (Test-Predicate 'OPT-UX-01' $f1) -and (-not (Test-Predicate 'OPT-UX-01' $f5)))
 Assert-True 'v5.0: Pruned placebo/risky IDs absent (CPU-04, OPT-04, OPT-05, OPT-MEM-02, OPT-HYG-01, OPT-HYG-02, HYG-2A-01)' ((-not $byId.ContainsKey('CPU-04')) -and (-not $byId.ContainsKey('OPT-04')) -and (-not $byId.ContainsKey('OPT-05')) -and (-not $byId.ContainsKey('OPT-MEM-02')) -and (-not $byId.ContainsKey('OPT-HYG-01')) -and (-not $byId.ContainsKey('OPT-HYG-02')) -and (-not $byId.ContainsKey('HYG-2A-01')))
 Assert-True 'v5.0: HW-08B (Stage-2 NVMe APST) eligible on 1-NVMe desktop' (Test-Predicate 'HW-08B' $f1)
+Initialize-WinOptNative
+$dispRows = @([WinOptNative]::GetAllDisplayRefreshRates())
+Assert-True 'v5.1: GetAllDisplayRefreshRates executes cleanly without throwing' ($null -ne $dispRows)
+$mockAdv = @([PSCustomObject]@{ Id = 'ADV-49'; Severity = 'INFO'; Message = 'Active VPN detected. Pass -OptIn OPT-NET-10 to prevent leaks.' })
+$actAdv = @(Get-WinOptActionableAdvisories -Advisories $mockAdv -AllTweaks $all -Env $f1)
+Assert-True 'v5.1: Get-WinOptActionableAdvisories maps advisory -OptIn ID to live tweak' ($actAdv.Count -eq 1 -and $actAdv[0].TweakId -eq 'OPT-NET-10')
+$bSnap = Get-WinOptBenchmark -SkipPing
+Assert-True 'v5.1: Get-WinOptBenchmark exposes numeric Before/After delta fields' ($bSnap.Processes -gt 0 -and $bSnap.UsedRamGb -gt 0 -and (-not [string]::IsNullOrEmpty($bSnap.CapturedAt)))
 Assert-True 'v5.0: Total catalog audited & expanded (>=230 tweaks)' ($all.Count -ge 230) "Count=$($all.Count)"
 
 Write-Host ''
