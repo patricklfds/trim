@@ -227,7 +227,8 @@ Assert-True 'v5.0: V5-CPU-01 (PERFEPP2) gated to 3-tier Hybrid desktop' ((-not (
 Assert-True 'v5.0: MEM-05 (MemoryCompression repair) eligible on <=16GB, skipped on 32GB' ((Test-Predicate 'MEM-05' $f5) -and (-not (Test-Predicate 'MEM-05' $f1)))
 Assert-True 'v5.0: HW-ETH-02/03 skipped on VM/RDP' ((-not (Test-Predicate 'HW-ETH-02' $f7)) -and (-not (Test-Predicate 'HW-ETH-03' $f7)))
 Assert-True 'v5.0: OPT-NET-09 (RX/TX rings) demoted to Tier2B & OPT-UX-01 Win11-only' (($byId['OPT-NET-09'].Tier -eq 'Tier2B') -and (Test-Predicate 'OPT-UX-01' $f1) -and (-not (Test-Predicate 'OPT-UX-01' $f5)))
-Assert-True 'v5.0: Rejected IDs absent (OPT-HYG-01, OPT-HYG-02, HYG-2A-01)' ((-not $byId.ContainsKey('OPT-HYG-01')) -and (-not $byId.ContainsKey('OPT-HYG-02')) -and (-not $byId.ContainsKey('HYG-2A-01')))
+Assert-True 'v5.0: Pruned placebo/risky IDs absent (CPU-04, OPT-04, OPT-05, OPT-MEM-02, OPT-HYG-01, OPT-HYG-02, HYG-2A-01)' ((-not $byId.ContainsKey('CPU-04')) -and (-not $byId.ContainsKey('OPT-04')) -and (-not $byId.ContainsKey('OPT-05')) -and (-not $byId.ContainsKey('OPT-MEM-02')) -and (-not $byId.ContainsKey('OPT-HYG-01')) -and (-not $byId.ContainsKey('OPT-HYG-02')) -and (-not $byId.ContainsKey('HYG-2A-01')))
+Assert-True 'v5.0: HW-08B (Stage-2 NVMe APST) eligible on 1-NVMe desktop' (Test-Predicate 'HW-08B' $f1)
 Assert-True 'v5.0: Total catalog audited & expanded (>=230 tweaks)' ($all.Count -ge 230) "Count=$($all.Count)"
 
 Write-Host ''

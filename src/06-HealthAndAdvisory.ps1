@@ -804,7 +804,7 @@ function Get-WinOptAdvisories {
         if ($elProcs.Count -gt 0) {
             $elMb = [math]::Round((($elProcs | Measure-Object -Property WorkingSet64 -Sum).Sum / 1MB), 0)
             if ($elMb -ge 4096) {
-                $adv.Add([PSCustomObject]@{ Id = 'ADV-45'; Severity = 'INFO'; Message = "Browsers & Electron apps currently consume $([math]::Round($elMb / 1024, 1)) GB RAM ($($elProcs.Count) processes). Consider -OptIn OPT-MEM-01/02." })
+                $adv.Add([PSCustomObject]@{ Id = 'ADV-45'; Severity = 'INFO'; Message = "Browsers & Electron apps currently consume $([math]::Round($elMb / 1024, 1)) GB RAM ($($elProcs.Count) processes). Consider -OptIn OPT-MEM-01." })
             }
         }
     } catch {}

@@ -34,7 +34,7 @@ irm https://raw.githubusercontent.com/patricklfds/trim/main/dist/trim.ps1 | iex
 
   +  Hardware & safety probe                                           142 ms
 
-  Ready to evaluate 168 safe optimizations (100% reversible, zero hard tradeoffs).
+  Ready to evaluate 167 safe optimizations (100% reversible, zero hard tradeoffs).
   [Enter] Optimize  [D] Dry-Run  [C] Drift  [B] Bench  [G] GUI  [R] Revert  [Q] Cancel
 ```
 
@@ -67,7 +67,7 @@ Most Windows optimizers either apply blind desktop hacks to laptops and hybrid C
 
 ## What It Covers
 
-**237 audited tweaks** (**168 automatic** with zero hard tradeoffs + **69 explicit opt-ins**) and **54 read-only diagnostics**, verified against Win10 22H2 and Win11 24H2/25H2:
+**233 audited tweaks** (**167 automatic** with zero hard tradeoffs + **66 explicit opt-ins**) and **54 read-only diagnostics**, verified against Win10 22H2 and Win11 24H2/25H2:
 
 - **Performance, Input & Frame Pacing:** Closes Win11 `Balanced` Best Performance overlay gaps (`PERFBOOSTPOL`, `PERFCHECK`, `LATENCYHINTUNPARK`, `LATENCYHINTEPP`, 2-tier and 3-tier Hybrid `PERFEPP`/`PERFEPP1`/`PERFEPP2`), Game Mode, Flip Model Windowed Optimizations, VRR, discrete GPU & PCIe Ethernet MSI/MSI-X mode, single-queue 2.5GbE RSS scaling off Core 0, Game DVR off (X3D-safe), Wi-Fi RSC off, Ethernet EEE/DMA off, and desktop USB/HID/audio/NVMe idle wake-lag fixes.
 - **Privacy, Telemetry & Win11 24H2/25H2 AI:** CIS Level 1 privacy policies, official ADMX blocks for Recall, Click to Do, Settings AI Agent, 25H2 MCP Agent Connectors, Copilot, Notepad AI, and Paint GenAI (preserving Remove Background), Start/Bing/Spotlight UI ads off (preserving Lock Screen wallpapers), Edge 138+ AI/privacy/Sleeping Tabs policies, gated AMD/Intel/NVIDIA/Office/Adobe/WinGet/Dev-CLI telemetry, 25+ scheduled tasks, ETW AutoLoggers, allowlisted AppX debloat, LLMNR/Wi-Fi Sense/6to4/ISATAP off (preserving Teredo), RFC 8981 IPv6 privacy, and automatic DNS-over-HTTPS when your DNS supports DoH.
@@ -145,7 +145,7 @@ The following are **permanently excluded** by design and enforced by automated G
 # Compile src/00..07*.ps1 -> dist/trim.ps1 and run Gate 1 AST, encoding, safety & AMSI lints
 .\build.ps1
 
-# Run all 61 unit, sandbox rollback, and 7-fixture mock-hardware matrix tests
+# Run all 62 unit, sandbox rollback, and 7-fixture mock-hardware matrix tests
 .\tests\Run-Tests.ps1
 ```
 
@@ -155,7 +155,7 @@ The following are **permanently excluded** by design and enforced by automated G
 - `src/`: Modular PowerShell 5.1 source (`00-Header.ps1` through `07-UI-And-Main.ps1`)
 - `dist/trim.ps1`: Compiled single-file release artifact (UTF-8 no-BOM, CRLF)
 - `build.ps1`: Bundler + Gate 1 AST, encoding, safety-boundary & AMSI lints
-- `tests/Run-Tests.ps1`: Gate 2 & 3 automated unit, sandbox rollback & 7-fixture hardware matrix tests (61 assertions)
+- `tests/Run-Tests.ps1`: Gate 2 & 3 automated unit, sandbox rollback & 7-fixture hardware matrix tests (62 assertions)
 - `.github/workflows/ci.yml`: Automated 4-gate Windows CI workflow
 - `research/`: Full v1-v5 engineering research, tweak catalogs, and adversarial QA audits
 

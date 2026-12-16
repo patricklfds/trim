@@ -226,10 +226,6 @@ function Get-WinOptTier1Tweaks {
         -SubgroupGuid '54533251-82be-4824-96c1-47b60b740d00' -SettingGuid 'be337238-0d82-4146-a960-4f3749d470c7' `
         -TargetValue 2 -ApplyAc $true -ApplyDc $false -RepairOnlyFromZero $true))
 
-    $tweaks.Add((New-WinOptRegTweak -Id 'CPU-04' -Name 'MMCSS System Responsiveness = 10' -Category 'CPU & Power' -Entries @(
-        @{ Path = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile'; Name = 'SystemResponsiveness'; Type = 'DWord'; Value = 10 }
-    )))
-
     $tweaks.Add((New-WinOptRegTweak -Id 'STB-01' -Name 'Disable Fast Startup (Keep Hibernate Intact)' -Category 'Stability' -Entries @(
         @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power'; Name = 'HiberbootEnabled'; Type = 'DWord'; Value = 0 }
     )))

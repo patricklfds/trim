@@ -220,13 +220,13 @@ function Get-WinOptTier2Tweaks {
             return @{ Eligible = $true; Reason = 'OK' }
         }))
 
-    $tweaks.Add((New-WinOptPowerTweak -Id 'HW-08B' -Name 'Secondary NVMe Idle Timeout = 5000 ms (AC)' -Category 'Hardware Auto' -Tier 'Tier2A' `
+    $tweaks.Add((New-WinOptPowerTweak -Id 'HW-08B' -Name 'Secondary (Stage-2) NVMe Idle Timeout = 5000 ms (AC)' -Category 'Hardware Auto' -Tier 'Tier2A' `
         -SubgroupGuid '0012ee47-9041-4b5d-9b77-535fba8b1442' -SettingGuid 'd3d55efd-c1ff-424e-9dc3-441be7833010' `
         -TargetValue 5000 -ApplyAc $true -ApplyDc $false -Predicate {
             param($Env, $Tweak)
             if (-not $Env.IsBareMetalX64) { return @{ Eligible = $false; Reason = 'Skipped on VM or ARM64' } }
             if ($Env.IsLaptop -or $Env.IsS0ix) { return @{ Eligible = $false; Reason = 'Desktop non-S0ix only' } }
-            if ($Env.NvmeCount -lt 2) { return @{ Eligible = $false; Reason = 'Requires >=2 NVMe drives' } }
+            if ($Env.NvmeCount -lt 1) { return @{ Eligible = $false; Reason = 'Requires NVMe drive' } }
             return @{ Eligible = $true; Reason = 'OK' }
         }))
 
@@ -681,16 +681,6 @@ function Get-WinOptTier2Tweaks {
 
     $tweaks.Add((New-WinOptRegTweak -Id 'OPT-03' -Name 'Fastest Keyboard Repeat Delay (0)' -Category 'Opt-In' -Tier 'Tier2B' -Entries @(
         @{ Path = 'HKCU*\Control Panel\Keyboard'; Name = 'KeyboardDelay'; Type = 'String'; Value = '0' }
-    )))
-
-    $tweaks.Add((New-WinOptRegTweak -Id 'OPT-04' -Name 'Win11 Global Timer Resolution Requests' -Category 'Opt-In' -Tier 'Tier2B' `
-        -Predicate { param($Env) if ($Env.IsWin11 -and -not $Env.IsLaptop) { @{ Eligible = $true; Reason = 'OK' } } else { @{ Eligible = $false; Reason = 'Win11 Desktop only' } } } `
-        -Entries @(
-            @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\kernel'; Name = 'GlobalTimerResolutionRequests'; Type = 'DWord'; Value = 1 }
-        )))
-
-    $tweaks.Add((New-WinOptRegTweak -Id 'OPT-05' -Name 'Win32PrioritySeparation = 0x2A (Fixed Quantum)' -Category 'Opt-In' -Tier 'Tier2B' -Entries @(
-        @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\PriorityControl'; Name = 'Win32PrioritySeparation'; Type = 'DWord'; Value = 0x2A }
     )))
 
     $tweaks.Add(@{
@@ -2401,10 +2391,6 @@ function Get-WinOptTier2Tweaks {
         }
         Revert = { param($Env, $Before) foreach ($s in @($Before)) { Restore-WinOptRegSnapshot -Snap $s } }
     })
-
-    $tweaks.Add((New-WinOptRegTweak -Id 'OPT-MEM-02' -Name 'Cap Microsoft Edge Total RAM Usage (4096 MB Policy)' -Category 'Opt-In' -Tier 'Tier2B' -Predicate $nonEnterprise2 -Entries @(
-        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'; Name = 'TotalMemoryLimitMb'; Type = 'DWord'; Value = 4096 }
-    )))
 
     $tweaks.Add((New-WinOptRegTweak -Id 'OPT-PRV-08' -Name 'Disable Phone Link & Start Menu Mobile Companion' -Category 'Opt-In' -Tier 'Tier2B' -Predicate $nonEnterprise2 -Entries @(
         @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System'; Name = 'EnableMmx'; Type = 'DWord'; Value = 0 },
