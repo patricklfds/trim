@@ -580,6 +580,9 @@ function Invoke-WinOptMain {
             Write-UiLine ("  ${m}memory     $rst$t$($b.MemoryText)$rst")
             Write-UiLine ("  ${m}last boot  $rst$t$($b.BootText)$rst")
             Write-UiLine ("  ${m}network    $rst$t$($b.GatewayText)$rst")
+            if ($b.PSObject.Properties['DnsText'] -and $b.DnsText) {
+                Write-UiLine ("  ${m}dns rtt    $rst$t$($b.DnsText)$rst")
+            }
             Write-UiLine ''
             return 0
         }

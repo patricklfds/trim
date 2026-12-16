@@ -222,7 +222,13 @@ Assert-True 'v3.0: V3-CPU-01 (PERFEPP1) eligible on Hybrid Desktop, skipped on n
 Assert-True 'v3.0: HW-10 (Disk Idle) skipped when no HDD present' (-not (Test-Predicate 'HW-10' $f1))
 Assert-True 'v3.0: Pruned unsafe/dead tweaks absent (APP-05, SHL-03, DSP-01, SVC-05, OPT-09)' ((-not $byId.ContainsKey('APP-05')) -and (-not $byId.ContainsKey('SHL-03')) -and (-not $byId.ContainsKey('DSP-01')) -and (-not $byId.ContainsKey('SVC-05')) -and (-not $byId.ContainsKey('OPT-09')))
 Assert-True 'v4.0: Zero-tradeoff invariant (DC CPU/Wi-Fi throttling tweaks are Tier2B opt-in, not auto)' (($byId['EFF-DC-02'].Tier -eq 'Tier2B') -and ($byId['EFF-DC-03'].Tier -eq 'Tier2B') -and ($byId['EFF-DC-05'].Tier -eq 'Tier2B') -and ($byId['EFF-DC-07'].Tier -eq 'Tier2B') -and ($byId['EFF-DC-09'].Tier -eq 'Tier2B'))
-Assert-True 'v4.0: Total catalog audited & expanded (>=170 tweaks)' ($all.Count -ge 170) "Count=$($all.Count)"
+Assert-True 'v5.0: ConvertFrom-WinOptJsonC strips //, /* */ comments & trailing commas safely' ((ConvertFrom-WinOptJsonC -RawText "{ // comment`n `"a`": 1, /* block */ }").a -eq 1)
+Assert-True 'v5.0: V5-CPU-01 (PERFEPP2) gated to 3-tier Hybrid desktop' ((-not (Test-Predicate 'V5-CPU-01' $f2)) -and (Test-Predicate 'V5-CPU-01' (New-MockEnv @{ EfficiencyClassCount = 3; IsDesktopNonS0ix = $true })))
+Assert-True 'v5.0: MEM-05 (MemoryCompression repair) eligible on <=16GB, skipped on 32GB' ((Test-Predicate 'MEM-05' $f5) -and (-not (Test-Predicate 'MEM-05' $f1)))
+Assert-True 'v5.0: HW-ETH-02/03 skipped on VM/RDP' ((-not (Test-Predicate 'HW-ETH-02' $f7)) -and (-not (Test-Predicate 'HW-ETH-03' $f7)))
+Assert-True 'v5.0: OPT-NET-09 (RX/TX rings) demoted to Tier2B & OPT-UX-01 Win11-only' (($byId['OPT-NET-09'].Tier -eq 'Tier2B') -and (Test-Predicate 'OPT-UX-01' $f1) -and (-not (Test-Predicate 'OPT-UX-01' $f5)))
+Assert-True 'v5.0: Rejected IDs absent (OPT-HYG-01, OPT-HYG-02, HYG-2A-01)' ((-not $byId.ContainsKey('OPT-HYG-01')) -and (-not $byId.ContainsKey('OPT-HYG-02')) -and (-not $byId.ContainsKey('HYG-2A-01')))
+Assert-True 'v5.0: Total catalog audited & expanded (>=230 tweaks)' ($all.Count -ge 230) "Count=$($all.Count)"
 
 Write-Host ''
 Write-Host "=== QA SUMMARY: $passed PASSED, $failed FAILED ===" -ForegroundColor $(if ($failed -eq 0) { 'Green' } else { 'Red' })

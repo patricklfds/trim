@@ -1,4 +1,4 @@
-# 6-Point Post-Flight Health Check & 13 Read-Only BIOS/Hardware/Network/App Advisories
+﻿# 6-Point Post-Flight Health Check & 13 Read-Only BIOS/Hardware/Network/App Advisories
 
 function Get-WinOptHealthSnapshot {
     param([object]$Env, [switch]$UseCache)
@@ -171,22 +171,33 @@ function Get-WinOptAdvisories {
         $adv.Add([PSCustomObject]@{ Id = 'ADV-10'; Severity = 'INFO'; Message = "$($runningOverlays.Count) overlay apps running ($($runningOverlays -join ', ')). Keep only 1-2 active to avoid frame-time spikes." })
     }
 
-    # ADV-11: Startup Apps Audit (Read-only count)
+    # ADV-11 (v5.0 upgraded): Startup Apps Audit (excludes disabled StartupApproved\Run entries via Base64 byte 0 odd check)
     try {
-        $runPaths = @("$($Env.UserHiveRoot)\Software\Microsoft\Windows\CurrentVersion\Run", 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run')
+        $runPairs = @(
+            @{ Run = "$($Env.UserHiveRoot)\Software\Microsoft\Windows\CurrentVersion\Run"; App = "$($Env.UserHiveRoot)\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" },
+            @{ Run = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'; App = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run' },
+            @{ Run = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run'; App = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run32' }
+        )
         $startupItems = @()
-        foreach ($rp in $runPaths) {
-            if (Test-Path $rp) {
-                $item = Get-ItemProperty $rp -ErrorAction SilentlyContinue
+        foreach ($pair in $runPairs) {
+            if (Test-Path $pair.Run) {
+                $item = Get-ItemProperty $pair.Run -ErrorAction SilentlyContinue
                 if ($item) {
                     foreach ($p in $item.PSObject.Properties) {
-                        if ($p.Name -notmatch '^PS(Path|ParentPath|ChildName|Drive|Provider)$') { $startupItems += $p.Name }
+                        if ($p.Name -match '^PS(Path|ParentPath|ChildName|Drive|Provider)$') { continue }
+                        $isDisabled = $false
+                        $ap = Get-WinOptRegSnapshot -Path $pair.App -Name $p.Name
+                        if ($ap.Existed -and $ap.Type -eq 'Binary' -and $ap.Value) {
+                            $b = [Convert]::FromBase64String([string]$ap.Value)
+                            if ($b.Length -gt 0 -and (($b[0] -band 1) -eq 1)) { $isDisabled = $true }
+                        }
+                        if (-not $isDisabled) { $startupItems += $p.Name }
                     }
                 }
             }
         }
         if ($startupItems.Count -ge 6) {
-            $adv.Add([PSCustomObject]@{ Id = 'ADV-11'; Severity = 'INFO'; Message = "$($startupItems.Count) Run startup entries detected ($($startupItems -join ', ')). Review Task Manager > Startup Apps." })
+            $adv.Add([PSCustomObject]@{ Id = 'ADV-11'; Severity = 'INFO'; Message = "$($startupItems.Count) active Run startup entries ($($startupItems -join ', ')). Pass -OptIn OPT-BOOT-01 or review Task Manager > Startup Apps." })
         }
     } catch {}
 
@@ -741,7 +752,295 @@ function Get-WinOptAdvisories {
         } catch {}
     }
 
+    # =========================================================================
+    # v5.0 ZERO-WRITE ADVISORIES (ADV-43..ADV-58)
+    # =========================================================================
+
+    # ADV-43: AMD Dual-CCD X3D 3D V-Cache Optimizer Service Health (strict Dual-CCD CPU regex)
+    if ($Env.CpuName -match '(7900X3D|7950X3D|9900X3D|9950X3D|7945HX3D|9955HX3D)') {
+        try {
+            $svc3d = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) { $Env.Cache.Services['amd3dvcacheSvc'] } else { Get-Service -Name 'amd3dvcacheSvc' -ErrorAction SilentlyContinue }
+            if (-not $svc3d -or $svc3d.Status -ne 'Running') {
+                $st = if ($svc3d) { "$($svc3d.Status)/$($svc3d.StartType)" } else { 'Missing' }
+                $adv.Add([PSCustomObject]@{ Id = 'ADV-43'; Severity = 'WARN'; Message = "AMD Dual-CCD X3D detected but amd3dvcacheSvc is $st. Install latest AMD Chipset Drivers (>=6.08) for CCD1 core parking." })
+            }
+        } catch {}
+    }
+
+    # ADV-44: Secondary NVMe DirectStorage / BypassIO Blocker Audit
+    if ($Env.BuildNumber -ge 22621 -and $Env.NvmeCount -gt 0 -and (Test-WinOptIsAdmin)) {
+        try {
+            $sysLetter = $env:SystemDrive.TrimEnd(':')
+            $secVols = @(Get-Volume -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Fixed' -and ([string]$_.DriveLetter -ne $sysLetter) })
+            foreach ($sv in $secVols) {
+                $drv = "$($sv.DriveLetter):"
+                $bio = (& fsutil.exe bypassio state $drv 2>$null) -join "`n"
+                if ($bio -match '\b506\b') {
+                    $drvMatch = [regex]::Matches($bio, '([a-zA-Z0-9_\-]+\.sys)') | ForEach-Object { $_.Groups[1].Value } | Where-Object { $_ -ne 'fvevol.sys' } | Select-Object -Unique
+                    if ($drvMatch) {
+                        $adv.Add([PSCustomObject]@{ Id = 'ADV-44'; Severity = 'INFO'; Message = "Secondary drive $drv DirectStorage BypassIO blocked (Status 506) by: $($drvMatch -join ', ')." })
+                    }
+                }
+            }
+        } catch {}
+    }
+
+    # ADV-45: Win11 24H2/25H2 Automatic Color Management (ACM) & Browser/Electron RAM Sprawl
+    try {
+        if ($Env.BuildNumber -ge 26100) {
+            $mRoot = 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\MonitorDataStore'
+            $acmCnt = 0
+            if (Test-Path $mRoot) {
+                foreach ($mk in @(Get-ChildItem -Path $mRoot -ErrorAction SilentlyContinue)) {
+                    $s = Get-WinOptRegSnapshot -Path $mk.PSPath -Name 'AutoColorManagementEnabled'
+                    if ($s.Existed -and $s.Type -eq 'DWord' -and [int]$s.Value -eq 1) { $acmCnt++ }
+                }
+            }
+            if ($acmCnt -gt 0) {
+                $adv.Add([PSCustomObject]@{ Id = 'ADV-45'; Severity = 'INFO'; Message = "Win11 Automatic Color Management (ACM) is active on $acmCnt display(s) (adds DWM composition pass). Pass -OptIn OPT-GPU-01 if unneeded." })
+            }
+        }
+        $elProcs = @(Get-Process -Name 'chrome','msedge','brave','Discord','Spotify','Teams','ms-teams','Slack','Code','steamwebhelper' -ErrorAction SilentlyContinue)
+        if ($elProcs.Count -gt 0) {
+            $elMb = [math]::Round((($elProcs | Measure-Object -Property WorkingSet64 -Sum).Sum / 1MB), 0)
+            if ($elMb -ge 4096) {
+                $adv.Add([PSCustomObject]@{ Id = 'ADV-45'; Severity = 'INFO'; Message = "Browsers & Electron apps currently consume $([math]::Round($elMb / 1024, 1)) GB RAM ($($elProcs.Count) processes). Consider -OptIn OPT-MEM-01/02." })
+            }
+        }
+    } catch {}
+
+    # ADV-46: High-Polling Mouse USB xHCI Hub Contention & 14-Day USB Reset Triage
+    if ($Env.IsDesktopNonS0ix) {
+        try {
+            $mice = @(Get-PnpDevice -Class Mouse -Status OK -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -like 'HID\VID_*' })
+            $hubWarn = $false
+            foreach ($m in $mice) {
+                $cur = $m.InstanceId
+                for ($hop = 0; $hop -lt 4; $hop++) {
+                    $prop = Get-PnpDeviceProperty -InstanceId $cur -KeyName 'DEVPKEY_Device_Parent' -ErrorAction SilentlyContinue
+                    if (-not $prop -or -not $prop.Data) { break }
+                    $par = [string]$prop.Data
+                    if ($par -like 'USB\VID_*' -and $hop -ge 1) {
+                        $pDev = Get-PnpDevice -InstanceId $par -ErrorAction SilentlyContinue
+                        if ($pDev -and $pDev.FriendlyName -match 'Generic USB Hub|SuperSpeed USB Hub') { $hubWarn = $true; break }
+                    }
+                    $cur = $par
+                }
+            }
+            if ($hubWarn) {
+                $adv.Add([PSCustomObject]@{ Id = 'ADV-46'; Severity = 'INFO'; Message = 'USB mouse detected behind an external/generic USB hub. For 2k/4k/8k Hz polling mice, plug directly into a rear motherboard CPU USB port.' })
+            }
+            $usbEvs = @(Get-WinEvent -LogName 'System' -FilterXPath "*[System[TimeCreated[timediff(@SystemTime) <= 1209600000] and (Level>=1 and Level<=3) and (Provider[@Name='USBXHCI'] or Provider[@Name='USBHUB3'])]]" -MaxEvents 20 -ErrorAction SilentlyContinue)
+            if ($usbEvs.Count -ge 3) {
+                $adv.Add([PSCustomObject]@{ Id = 'ADV-46'; Severity = 'WARN'; Message = "$($usbEvs.Count) USB xHCI/Hub error event(s) in last 14 days. Check USB cables, hubs, or motherboard BIOS/AGESA USB fixes." })
+            }
+        } catch {}
+    }
+
+    # ADV-47: OEM Audio APO Bloat, BT HFP Mono Trap & MMDevices Sample-Rate / Exclusive Mode Audit
+    try {
+        $svcs = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) { $Env.Cache.Services } else { @{} }
+        $apos = @()
+        foreach ($an in @('NahimicService','WavesSysSvc','SonicStudio3Svc','A-Volute*','DTSApo4Service')) {
+            if ($an.EndsWith('*')) {
+                $pref = $an.TrimEnd('*')
+                foreach ($k in $svcs.Keys) { if ($k -like "$pref*" -and $svcs[$k].Status -eq 'Running') { $apos += $k } }
+            } elseif ($svcs.ContainsKey($an) -and $svcs[$an].Status -eq 'Running') { $apos += $an }
+        }
+        if ($apos.Count -gt 0) {
+            $adv.Add([PSCustomObject]@{ Id = 'ADV-47'; Severity = 'INFO'; Message = "OEM Audio APO service(s) running ($($apos -join ', ')). Known source of audio DPC latency; disable audio enhancements if unused." })
+        }
+        $renderRoot = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render'
+        if (Test-Path $renderRoot) {
+            $hiSr = $false; $loSr = $false; $exclOff = $false
+            foreach ($ep in @(Get-ChildItem -Path $renderRoot -ErrorAction SilentlyContinue)) {
+                $st = Get-WinOptRegSnapshot -Path $ep.PSPath -Name 'DeviceState'
+                if (-not ($st.Existed -and [int]$st.Value -eq 1)) { continue }
+                $pp = Join-Path $ep.PSPath 'Properties'
+                if (-not (Test-Path $pp)) { continue }
+                # Exclude Bluetooth HFP endpoints (BTHHFENUM) which legitimately sit at 16 kHz mono
+                $idSnap = Get-WinOptRegSnapshot -Path $pp -Name '{b3f8fa53-0004-438e-9003-51a46e139bfc},2'
+                if ($idSnap.Existed -and [string]$idSnap.Value -match 'BTHHFENUM') { continue }
+                $fmtSnap = Get-WinOptRegSnapshot -Path $pp -Name '{f19f064d-082c-4e27-bc73-6882a1bb8e4c},0'
+                if ($fmtSnap.Existed -and $fmtSnap.Type -eq 'Binary' -and $fmtSnap.Value) {
+                    $bytes = [Convert]::FromBase64String([string]$fmtSnap.Value)
+                    if ($bytes.Length -ge 26) {
+                        $wTag = [BitConverter]::ToUInt16($bytes, 8)
+                        if ($wTag -in @(1, 3, 65534)) {
+                            $sr = [BitConverter]::ToUInt32($bytes, 12)
+                            if ($sr -ge 192000) { $hiSr = $true }
+                            elseif ($sr -gt 0 -and $sr -lt 44100) { $loSr = $true }
+                        }
+                    }
+                }
+                $exSnap = Get-WinOptRegSnapshot -Path $pp -Name '{b3f8fa53-0004-438e-9003-51a46e139bfc},3'
+                if ($exSnap.Existed -and $exSnap.Type -eq 'DWord' -and [int]$exSnap.Value -eq 0) { $exclOff = $true }
+            }
+            if ($hiSr) { $adv.Add([PSCustomObject]@{ Id = 'ADV-47'; Severity = 'INFO'; Message = 'Active audio output set to >=192 kHz (increases Windows audio mixer CPU/resampling overhead; 48 kHz 24-bit is optimal for gaming).' }) }
+            if ($loSr) { $adv.Add([PSCustomObject]@{ Id = 'ADV-47'; Severity = 'INFO'; Message = 'Active audio output stuck below 44.1 kHz (telephony quality). Check Sound > Properties > Default Format.' }) }
+            if ($exclOff) { $adv.Add([PSCustomObject]@{ Id = 'ADV-47'; Severity = 'INFO'; Message = 'WASAPI Exclusive Mode is disabled on an active audio output.' }) }
+        }
+    } catch {}
+
+    # ADV-48: Extended ISR Storm (>=10% Interrupt Time) & Non-1:1 Windows Mouse Sensitivity (Desktop)
+    try {
+        $isr = Get-CimInstance -ClassName 'Win32_PerfFormattedData_PerfOS_Processor' -Filter "Name='_Total'" -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($isr -and $isr.PSObject.Properties['PercentInterruptTime'] -and [int]$isr.PercentInterruptTime -ge 10) {
+            $adv.Add([PSCustomObject]@{ Id = 'ADV-48'; Severity = 'WARN'; Message = "Elevated hardware ISR load ($($isr.PercentInterruptTime)% interrupt time). Check GPU/NIC/USB drivers via LatencyMon." })
+        }
+        if ($Env.IsDesktopNonS0ix) {
+            $ms = Get-WinOptRegSnapshot -Path (Resolve-WinOptRegPath -Path 'HKCU*\Control Panel\Mouse' -Env $Env) -Name 'MouseSensitivity'
+            if ($ms.Existed -and [string]$ms.Value -ne '10') {
+                $adv.Add([PSCustomObject]@{ Id = 'ADV-48'; Severity = 'INFO'; Message = "Windows pointer speed is $($ms.Value)/20 (non-1:1 scaling; 10/20 = 6/11 notch avoids pixel skipping in non-RawInput apps)." })
+            }
+        }
+    } catch {}
+
+    # ADV-49: VPN Active SMHNR DNS Leak Audit & Win11 Wi-Fi 7 MLO Readiness
+    try {
+        $vpnNics = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and ($_.InterfaceDescription -match 'WireGuard|Wintun|TAP-Windows|OpenVPN|Tailscale|ProtonVPN|Mullvad|NordLynx') })
+        if ($vpnNics.Count -gt 0) {
+            $smhnr = Get-WinOptRegSnapshot -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient' -Name 'DisableSmartNameResolution'
+            if (-not ($smhnr.Existed -and [int]$smhnr.Value -eq 1)) {
+                $adv.Add([PSCustomObject]@{ Id = 'ADV-49'; Severity = 'INFO'; Message = "Active VPN adapter detected ($($vpnNics[0].Name)) while Windows SMHNR parallel DNS is enabled. Pass -OptIn OPT-NET-10 to prevent VPN DNS leaks." })
+            }
+        }
+    } catch {}
+
+    # ADV-50: Locale-Independent Boot Culprit Diagnostics (Event IDs 100/101/102/103)
+    try {
+        $b100 = Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-Diagnostics-Performance/Operational'; Id = 100 } -MaxEvents 1 -ErrorAction SilentlyContinue
+        if ($b100) {
+            [xml]$x100 = $b100.ToXml()
+            $d100 = @{}
+            foreach ($n in $x100.Event.EventData.Data) {
+                $txt = if ($n -is [System.Xml.XmlElement]) { $n.InnerText } else { [string]$n }
+                if ($n.Name) { $d100[$n.Name] = $txt }
+            }
+            $btMs = if ($d100.ContainsKey('BootTime')) { [int]$d100['BootTime'] } else { 0 }
+            if ($btMs -ge 35000) {
+                $culprits = @()
+                $bCulp = @(Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-Diagnostics-Performance/Operational'; Id = @(101,102,103) } -MaxEvents 15 -ErrorAction SilentlyContinue)
+                foreach ($ce in $bCulp) {
+                    [xml]$xc = $ce.ToXml()
+                    $dc = @{}
+                    foreach ($cn in $xc.Event.EventData.Data) {
+                        $ct = if ($cn -is [System.Xml.XmlElement]) { $cn.InnerText } else { [string]$cn }
+                        if ($cn.Name) { $dc[$cn.Name] = $ct }
+                    }
+                    if ($dc.ContainsKey('Name') -and $dc.ContainsKey('TotalTime')) {
+                        $culprits += [PSCustomObject]@{ Name = $dc['Name']; Ms = [int]$dc['TotalTime'] }
+                    }
+                }
+                $top = @($culprits | Sort-Object Ms -Descending | Select-Object -First 3 | ForEach-Object { "$($_.Name) ($([math]::Round($_.Ms/1000,1))s)" }) -join ', '
+                $topSuffix = if ($top) { " (top culprits: $top)" } else { '' }
+                $adv.Add([PSCustomObject]@{ Id = 'ADV-50'; Severity = 'INFO'; Message = "Slow last boot ($([math]::Round($btMs/1000,1))s)$topSuffix." })
+            }
+        }
+    } catch {}
+
+    # ADV-51: OEM / RGB / DPC Bloatware Tax Audit (Read-Only, Zero Force-Uninstall)
+    try {
+        $procs = @(Get-Process -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ProcessName -Unique)
+        $hogs = @()
+        $hogMap = [ordered]@{
+            'ArmouryCrate' = 'Armoury Crate (consider G-Helper on ASUS laptops)'
+            'iCUE'         = 'Corsair iCUE (known high idle CPU/DPC)'
+            'RazerSynapse' = 'Razer Synapse'
+            'MSI.CentralServer' = 'MSI Center'
+            'Overwolf'     = 'Overwolf'
+            'KillerNetworkService' = 'Killer Control Center'
+        }
+        foreach ($k in $hogMap.Keys) {
+            if ($procs | Where-Object { $_ -like "$k*" } | Select-Object -First 1) { $hogs += $hogMap[$k] }
+        }
+        if ($hogs.Count -gt 0) {
+            $adv.Add([PSCustomObject]@{ Id = 'ADV-51'; Severity = 'INFO'; Message = "Heavy OEM/RGB/overlay suite(s) active: $($hogs -join '; '). Consider lightweight alternatives if experiencing micro-stutter." })
+        }
+    } catch {}
+
+    # ADV-52: BIOS Age + Intel 13th/14th Gen 0x12F Microcode Guard & Chipset Audit
+    if ($Env.IsBareMetalX64) {
+        try {
+            $bios = Get-CimInstance -ClassName 'Win32_BIOS' -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($bios -and $bios.ReleaseDate) {
+                $bDate = [datetime]$bios.ReleaseDate
+                $ageDays = [int]((Get-Date) - $bDate).TotalDays
+                if ($Env.IsDesktopNonS0ix -and $Env.CpuName -match 'i[579]-1[34]\d{3}' -and $bDate -lt [datetime]'2025-05-01') {
+                    $adv.Add([PSCustomObject]@{ Id = 'ADV-52'; Severity = 'WARN'; Message = "Desktop Intel 13th/14th Gen CPU with BIOS dated $($bDate.ToString('yyyy-MM-dd')) (pre-0x12F Vmin Shift fix). Update motherboard BIOS for stability/longevity." })
+                } elseif ($ageDays -ge 730) {
+                    $adv.Add([PSCustomObject]@{ Id = 'ADV-52'; Severity = 'INFO'; Message = "System BIOS is $([math]::Round($ageDays/365,1)) years old ($($bDate.ToString('yyyy-MM-dd'))). Check motherboard/OEM support for AGESA/security/USB fixes." })
+                }
+            }
+        } catch {}
+    }
+
+    # ADV-53: VC++ 2015-2022 (v14) Runtime & DriverStore Bloat Check
+    try {
+        $vc64 = Get-WinOptRegSnapshot -Path 'HKLM:\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64' -Name 'Installed'
+        if (-not ($vc64.Existed -and [int]$vc64.Value -eq 1)) {
+            $adv.Add([PSCustomObject]@{ Id = 'ADV-53'; Severity = 'INFO'; Message = 'Microsoft Visual C++ 2015-2022 x64 Redistributable not detected (required by most modern PC games).' })
+        }
+        $dsDir = "$env:SystemRoot\System32\DriverStore\FileRepository"
+        if (Test-Path -LiteralPath $dsDir) {
+            $pkgCnt = @(Get-ChildItem -LiteralPath $dsDir -Directory -ErrorAction SilentlyContinue).Count
+            if ($pkgCnt -ge 350) {
+                $adv.Add([PSCustomObject]@{ Id = 'ADV-53'; Severity = 'INFO'; Message = "DriverStore\FileRepository holds $pkgCnt driver packages (stale GPU/chipset packages accumulate GBs; inspect with DriverStore Explorer)." })
+            }
+        }
+    } catch {}
+
+    # ADV-54: Discord Hardware Acceleration, Steam WebHelper & Win11 25H2 Explorer AI Actions
+    try {
+        $userProfile = $env:USERPROFILE
+        if ($Env.InteractiveSid) {
+            $ps = Get-WinOptRegSnapshot -Path "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$($Env.InteractiveSid)" -Name 'ProfileImagePath'
+            if ($ps.Existed -and $ps.Value) { $userProfile = [Environment]::ExpandEnvironmentVariables([string]$ps.Value) }
+        }
+        $discJson = Join-Path $userProfile 'AppData\Roaming\discord\settings.json'
+        if (Test-Path -LiteralPath $discJson) {
+            $dj = Get-Content -LiteralPath $discJson -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
+            $hwAcc = $true
+            if ($null -ne $dj -and $dj.PSObject.Properties['ENABLE_HARDWARE_ACCELERATION']) { $hwAcc = [bool]$dj.ENABLE_HARDWARE_ACCELERATION }
+            if ($hwAcc) {
+                $adv.Add([PSCustomObject]@{ Id = 'ADV-54'; Severity = 'INFO'; Message = 'Discord Hardware Acceleration is ON (can cause GPU clock contention/stutter in borderless games). Disable in Discord > Advanced if needed.' })
+            }
+        }
+        $swProcs = @(Get-Process -Name 'steamwebhelper' -ErrorAction SilentlyContinue)
+        if ($swProcs.Count -gt 0) {
+            $swMb = [math]::Round((($swProcs | Measure-Object -Property WorkingSet64 -Sum).Sum / 1MB), 0)
+            if ($swMb -ge 800) {
+                $adv.Add([PSCustomObject]@{ Id = 'ADV-54'; Severity = 'INFO'; Message = "Steam WebHelper is using $swMb MB RAM ($($swProcs.Count) processes). Disable GPU accelerated rendering in Steam > Interface if unwanted." })
+            }
+        }
+    } catch {}
+
     return $adv.ToArray()
+}
+
+function Measure-WinOptDnsUdpRtt {
+    param([string]$ServerIp)
+    try {
+        $ipAddr = [System.Net.IPAddress]::Parse($ServerIp)
+        $udp = [System.Net.Sockets.UdpClient]::new($ipAddr.AddressFamily)
+        $udp.Client.ReceiveTimeout = 600
+        $udp.Client.SendTimeout = 600
+        # 29-byte RFC 1035 Standard Query for example.com (IN A), bypassing Windows Dnscache
+        $pkt = [byte[]](0x4A,0x7B,0x01,0x00,0x00,0x01,0x00,0x00,0x00,0x00,0x00,0x00,
+                        0x07,0x65,0x78,0x61,0x6D,0x70,0x6C,0x65,0x03,0x63,0x6F,0x6D,0x00,
+                        0x00,0x01,0x00,0x01)
+        $ep = [System.Net.IPEndPoint]::new($ipAddr, 53)
+        $anyIp = if ($ipAddr.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6) { [System.Net.IPAddress]::IPv6Any } else { [System.Net.IPAddress]::Any }
+        $remote = [System.Net.IPEndPoint]::new($anyIp, 0)
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        [void]$udp.Send($pkt, $pkt.Length, $ep)
+        [void]$udp.Receive([ref]$remote)
+        $sw.Stop()
+        $udp.Close()
+        return [math]::Round($sw.Elapsed.TotalMilliseconds, 1)
+    } catch {
+        return $null
+    }
 }
 
 function Get-WinOptBenchmark {
@@ -796,12 +1095,38 @@ function Get-WinOptBenchmark {
                     for ($k = 1; $k -lt $rtts.Count; $k++) { $jitSum += [math]::Abs($rtts[$k] - $rtts[$k - 1]) }
                     $jit = [math]::Round(($jitSum / ($rtts.Count - 1)), 2)
                     $netInfo = "Gateway $gw avg ${avg}ms, jitter ${jit}ms"
+                    if ($jit -ge 3.0) { $netInfo += ' (elevated jitter — check Wi-Fi interference or router SQM/CAKE)' }
                 } else {
                     $netInfo = "Gateway $gw unreachable"
                 }
             }
         } catch {
             $netInfo = 'Unavailable'
+        }
+    }
+
+    # Zero-binary raw UDP/53 DNS RTT comparison (Active DNS vs Cloudflare / Google / Quad9)
+    $dnsInfo = 'Skipped (offline)'
+    if (-not $SkipPing) {
+        try {
+            $activeDns = $null
+            $up = Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' } | Select-Object -First 1
+            if ($up) {
+                $activeDns = @(Get-DnsClientServerAddress -InterfaceIndex $up.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | ForEach-Object { $_.ServerAddresses }) | Select-Object -First 1
+            }
+            $probes = [ordered]@{}
+            if ($activeDns) { $probes["Active($activeDns)"] = $activeDns }
+            $probes['1.1.1.1'] = '1.1.1.1'
+            $probes['8.8.8.8'] = '8.8.8.8'
+            $probes['9.9.9.9'] = '9.9.9.9'
+            $parts = @()
+            foreach ($lbl in $probes.Keys) {
+                $ms = Measure-WinOptDnsUdpRtt -ServerIp $probes[$lbl]
+                if ($null -ne $ms) { $parts += "${lbl} ${ms}ms" }
+            }
+            $dnsInfo = if ($parts.Count -gt 0) { $parts -join ' | ' } else { 'UDP/53 blocked or unreachable' }
+        } catch {
+            $dnsInfo = 'Unavailable'
         }
     }
 
@@ -812,5 +1137,6 @@ function Get-WinOptBenchmark {
         MemoryText  = "$usedGb / $totalGb GB"
         BootText    = $bootInfo
         GatewayText = $netInfo
+        DnsText     = $dnsInfo
     }
 }

@@ -6,7 +6,7 @@
 
 Zero external binaries · Plain-text auditable · Anti-cheat safe · 100% reversible
 
-[![Version](https://img.shields.io/badge/version-4.0.0-111827?style=flat-square)](https://github.com/patricklfds/trim)
+[![Version](https://img.shields.io/badge/version-5.0.0-111827?style=flat-square)](https://github.com/patricklfds/trim)
 [![CI](https://img.shields.io/github/actions/workflow/status/patricklfds/trim/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/patricklfds/trim/actions/workflows/ci.yml)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0ea5e9?style=flat-square)](#quick-start)
 [![PowerShell](https://img.shields.io/badge/PowerShell-5.1%2B-2563eb?style=flat-square)](#quick-start)
@@ -28,7 +28,7 @@ irm https://raw.githubusercontent.com/patricklfds/trim/main/dist/trim.ps1 | iex
 `trim` probes your hardware first and **pauses before making any changes**:
 
 ```text
-  trim  v4.0.0                                                     [ LIVE ]
+  trim  v5.0.0                                                     [ LIVE ]
   ──────────────────────────────────────────────────────────────────────────
   system     Windows 11 Home (26300) · 12th Gen Intel Core i7-12700H (14C Hybrid)
   hardware   31.7 GB RAM · S0ix Laptop (AC) · vgk, vgc protected
@@ -36,7 +36,7 @@ irm https://raw.githubusercontent.com/patricklfds/trim/main/dist/trim.ps1 | iex
 
   ✓  Hardware & safety probe                                         142 ms
 
-  Ready to evaluate 154 safe optimizations (100% reversible, zero security/update/anti-cheat changes).
+  Ready to evaluate 168 safe optimizations (100% reversible, zero hard tradeoffs).
   [Enter] Optimize  [D] Dry-Run  [C] Drift  [B] Bench  [G] GUI  [R] Revert  [Q] Cancel
 ```
 
@@ -71,9 +71,9 @@ Most Windows optimizers fall into two traps: static tweak lists that apply dange
 
 ---
 
-## What `trim` v4.0 optimizes
+## What `trim` v5.0 optimizes
 
-Every single tweak in `trim` passed a line-by-line adversarial QA audit requiring **zero bugs**, **100% safety**, and **strictly positive (`> 0`) impact**.
+Every single tweak in `trim` passed a line-by-line adversarial QA audit requiring **zero bugs**, **100% safety**, **strictly positive (`> 0`) impact**, and **zero hard tradeoffs** in the default auto-apply tiers.
 
 - **CPU, Scheduler & Power:** Closes Windows 11 `Balanced` Best Performance overlay gaps (`PERFBOOSTPOL=100`, `PERFCHECK=15`, topology-aware `LATENCYHINTUNPARK` across 2-tier and 3-tier Hybrid CPUs, AC-only `LATENCYHINTEPP=0`, and desktop `PERFEPP`/`PERFEPP1=0`), enables Game Mode, repairs disabled boost/idle states, disables Fast Startup (keeping Hibernate intact), WPBT, and Fault Tolerant Heap (`FTH`). Automatically protects Intel Thread Director, AMD Dual-CCD X3D core parking, and S0ix laptops.
 - **GPU, Display, Audio & Input:** Disables Game DVR background capture (X3D-safe), enables VRR and Win11 Windowed Game Optimizations (token-preserving), enables discrete GPU MSI mode, repairs disabled AMD UMD Shader Cache, disables communications audio ducking, suppresses accessibility shortcut popups (skipping active accessibility users), and disables desktop USB/audio/Bluetooth idle wake-lag.

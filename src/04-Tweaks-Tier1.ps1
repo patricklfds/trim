@@ -1873,6 +1873,302 @@ function Get-WinOptTier1Tweaks {
         Revert = { param($Env, $Before) foreach ($s in @($Before)) { Restore-WinOptRegSnapshot -Snap $s } }
     })
 
+    # =========================================================================
+    # v5.0 TIER 1: ZERO-TRADEOFF SELF-HEALING, CIS L1, CLEANUP & NAS FIXES
+    # =========================================================================
+
+    # MNT-04: Signature-verified stale unpacked GPU installer cleanup (>14d, reparse-point safe, hard-excludes Installer2 & C:\Intel)
+    $tweaks.Add(@{
+        Id = 'MNT-04'; Name = 'Clean Stale Unpacked NVIDIA/AMD GPU Installer Folders (>14d)'; Category = 'Maintenance'; Tier = 'Tier1'; Kind = 'Custom'; Criticality = 'Standard'
+        Predicate = $null
+        Detect = {
+            param($Env)
+            $busy = @(Get-Process -Name 'setup','RadeonSoftware','AMDSoftwareInstaller' -ErrorAction SilentlyContinue)
+            if ($busy.Count -gt 0) { return @{ AlreadyOptimal = $true; Before = @(); Reason = 'Active GPU installer running' } }
+            $cutoff = (Get-Date).AddDays(-14)
+            $targets = @()
+            $nvRoot = "$env:SystemDrive\NVIDIA\DisplayDriver"
+            if (Test-Path -LiteralPath $nvRoot) {
+                foreach ($d in @(Get-ChildItem -LiteralPath $nvRoot -Directory -ErrorAction SilentlyContinue)) {
+                    if (($d.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                    if ($d.LastWriteTime -lt $cutoff -and $d.Name -match '^\d+\.\d+') {
+                        $hasSig = (Test-Path (Join-Path $d.FullName 'Win11_Win10-DCH_64\International\setup.exe')) -or
+                                  (Test-Path (Join-Path $d.FullName 'Win10_64\International\setup.exe')) -or
+                                  (Test-Path (Join-Path $d.FullName 'setup.exe'))
+                        if ($hasSig) { $targets += $d.FullName }
+                    }
+                }
+            }
+            $amdRoot = "$env:SystemDrive\AMD"
+            if (Test-Path -LiteralPath $amdRoot) {
+                foreach ($d in @(Get-ChildItem -LiteralPath $amdRoot -Directory -ErrorAction SilentlyContinue)) {
+                    if (($d.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                    if ($d.LastWriteTime -lt $cutoff -and $d.Name -match '^(AMD-Software|WHQL-|Chipset_Software|Win10-|Win11-|Radeon-)') {
+                        $hasSig = (Test-Path (Join-Path $d.FullName 'Setup.exe')) -or (Test-Path (Join-Path $d.FullName 'Packages\Drivers')) -or (Test-Path (Join-Path $d.FullName 'Config\InstallManifest.json'))
+                        if ($hasSig) { $targets += $d.FullName }
+                    }
+                }
+            }
+            return @{ AlreadyOptimal = ($targets.Count -eq 0); Before = $targets; Reason = if ($targets.Count -gt 0) { "Remove $($targets.Count) stale unpacked GPU installer folder(s) >14d" } else { 'No stale unpacked GPU installers found' } }
+        }
+        Apply = {
+            param($Env, $Before)
+            foreach ($dir in @($Before)) {
+                if ($dir -and (Test-Path -LiteralPath $dir)) {
+                    $di = Get-Item -LiteralPath $dir -ErrorAction SilentlyContinue
+                    if ($di -and (($di.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0)) {
+                        Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+                    }
+                }
+            }
+        }
+        Verify = { return $true }
+        Revert = $null
+    })
+
+    # INP-05: Repair dangerously low MouseDataQueueSize / KeyboardDataQueueSize (<20 -> 100)
+    $tweaks.Add(@{
+        Id = 'INP-05'; Name = 'Repair Dangerously Low Mouse/Keyboard Data Queue Size (<20 -> 100)'; Category = 'Input & Audio'; Tier = 'Tier1'; Kind = 'Custom'; Criticality = 'Standard'
+        Predicate = $null
+        Detect = {
+            param($Env)
+            $bad = @()
+            foreach ($e in @(
+                @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Services\mouclass\Parameters'; Name = 'MouseDataQueueSize' },
+                @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Services\kbdclass\Parameters'; Name = 'KeyboardDataQueueSize' }
+            )) {
+                $s = Get-WinOptRegSnapshot -Path $e.Path -Name $e.Name
+                if ($s.Existed -and $s.Type -eq 'DWord' -and [int]$s.Value -lt 20) { $bad += $s }
+            }
+            return @{ AlreadyOptimal = ($bad.Count -eq 0); Before = $bad; Reason = if ($bad.Count -gt 0) { "Repair $($bad.Count) undersized HID input queue(s) to 100" } else { 'HID input queue sizes healthy' } }
+        }
+        Apply  = { param($Env, $Before) foreach ($s in @($Before)) { Set-WinOptRegValue -Path $s.Path -Name $s.Name -Type 'DWord' -Value 100 } }
+        Verify = {
+            param($Env)
+            foreach ($e in @(
+                @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Services\mouclass\Parameters'; Name = 'MouseDataQueueSize' },
+                @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Services\kbdclass\Parameters'; Name = 'KeyboardDataQueueSize' }
+            )) {
+                $s = Get-WinOptRegSnapshot -Path $e.Path -Name $e.Name
+                if ($s.Existed -and $s.Type -eq 'DWord' -and [int]$s.Value -lt 20) { return $false }
+            }
+            return $true
+        }
+        Revert = { param($Env, $Before) foreach ($s in @($Before)) { Restore-WinOptRegSnapshot -Snap $s } }
+    })
+
+    # AUD-02: Repair disabled MMCSS service (Disabled -> Automatic)
+    $tweaks.Add(@{
+        Id = 'AUD-02'; Name = 'Repair Disabled MMCSS Service (Audio/Real-Time Scheduling)'; Category = 'Input & Audio'; Tier = 'Tier1'; Kind = 'Service'; Criticality = 'Standard'
+        Predicate = $null
+        Detect = {
+            param($Env)
+            $s = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) { $Env.Cache.Services['MMCSS'] } else { Get-Service -Name 'MMCSS' -ErrorAction SilentlyContinue }
+            if (-not $s) { return @{ AlreadyOptimal = $true; Before = $null; Reason = 'MMCSS service absent' } }
+            $broken = ($s.StartType -eq 'Disabled')
+            return @{ AlreadyOptimal = (-not $broken); Before = @{ StartType = [string]$s.StartType }; Reason = if ($broken) { 'Restore disabled MMCSS service to Automatic' } else { 'MMCSS service healthy' } }
+        }
+        Apply  = { param($Env, $Before) Set-Service -Name 'MMCSS' -StartupType Automatic -ErrorAction Stop }
+        Verify = {
+            param($Env)
+            $s = Get-Service -Name 'MMCSS' -ErrorAction SilentlyContinue
+            return (-not $s -or $s.StartType -ne 'Disabled')
+        }
+        Revert = { param($Env, $Before) if ($Before -and $Before.StartType) { Set-Service -Name 'MMCSS' -StartupType $Before.StartType -ErrorAction SilentlyContinue } }
+    })
+
+    # NET-08: Auto-repair broken NCSI Active Probing (restores Win11 captive portals, Store & Office)
+    $tweaks.Add(@{
+        Id = 'NET-08'; Name = 'Repair Broken NCSI Active Probing (Captive Portals & Store)'; Category = 'Network'; Tier = 'Tier1'; Kind = 'Custom'; Criticality = 'NetworkCritical'
+        Predicate = $nonEnterprise
+        Detect = {
+            param($Env)
+            $s1 = Get-WinOptRegSnapshot -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\NlaSvc\Parameters\Internet' -Name 'EnableActiveProbing'
+            $s2 = Get-WinOptRegSnapshot -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\NetworkConnectivityStatusIndicator' -Name 'NoActiveProbe'
+            $b1 = ($s1.Existed -and $s1.Type -eq 'DWord' -and [int]$s1.Value -eq 0)
+            $b2 = ($s2.Existed -and $s2.Type -eq 'DWord' -and [int]$s2.Value -eq 1)
+            $opt = (-not $b1) -and (-not $b2)
+            return @{ AlreadyOptimal = $opt; Before = @{ S1 = $s1; S2 = $s2; B1 = $b1; B2 = $b2 }; Reason = if ($opt) { 'NCSI Active Probing healthy' } else { 'Restore NCSI Active Probing' } }
+        }
+        Apply = {
+            param($Env, $Before)
+            if ($Before.B1) { Set-WinOptRegValue -Path $Before.S1.Path -Name 'EnableActiveProbing' -Type 'DWord' -Value 1 }
+            if ($Before.B2) { Set-WinOptRegValue -Path $Before.S2.Path -Name 'NoActiveProbe' -Type 'DWord' -Value 0 }
+        }
+        Verify = {
+            param($Env)
+            $s1 = Get-WinOptRegSnapshot -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\NlaSvc\Parameters\Internet' -Name 'EnableActiveProbing'
+            $s2 = Get-WinOptRegSnapshot -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\NetworkConnectivityStatusIndicator' -Name 'NoActiveProbe'
+            $ok1 = (-not $s1.Existed) -or ([int]$s1.Value -ne 0)
+            $ok2 = (-not $s2.Existed) -or ([int]$s2.Value -ne 1)
+            return ($ok1 -and $ok2)
+        }
+        Revert = {
+            param($Env, $Before)
+            if ($Before.B1) { Restore-WinOptRegSnapshot -Snap $Before.S1 }
+            if ($Before.B2) { Restore-WinOptRegSnapshot -Snap $Before.S2 }
+        }
+    })
+
+    # NET-09: Repair adapter-level disabled RSS & disabled TCP/UDP IPv4 Checksum Offloads
+    $tweaks.Add(@{
+        Id = 'NET-09'; Name = 'Repair Disabled NIC RSS & IPv4 Checksum Offloads'; Category = 'Network'; Tier = 'Tier1'; Kind = 'Custom'; Criticality = 'NetworkCritical'
+        Predicate = {
+            param($Env)
+            if ($Env.IsRdpActive) { return @{ Eligible = $false; Reason = 'Skipped during active RDP/SSH session' } }
+            return @{ Eligible = $true; Reason = 'OK' }
+        }
+        Detect = {
+            param($Env)
+            $nics = if ($Env.PSObject.Properties['Cache'] -and $Env.Cache) { $Env.Cache.UpNics } else { @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' }) }
+            $fixes = @()
+            foreach ($n in @($nics)) {
+                if (-not $n -or $n.PnPDeviceID -notmatch '^PCI\\VEN_') { continue }
+                $rss = Get-NetAdapterRss -Name $n.Name -ErrorAction SilentlyContinue
+                $rssBad = ($null -ne $rss -and (-not [bool]$rss.Enabled))
+                $ck = Get-NetAdapterChecksumOffload -Name $n.Name -ErrorAction SilentlyContinue
+                $tcpBad = ($null -ne $ck -and [string]$ck.TcpIPv4 -eq 'Disabled')
+                $udpBad = ($null -ne $ck -and [string]$ck.UdpIPv4 -eq 'Disabled')
+                if ($rssBad -or $tcpBad -or $udpBad) {
+                    $fixes += @{ Name = $n.Name; RssBad = $rssBad; TcpBad = $tcpBad; UdpBad = $udpBad }
+                }
+            }
+            return @{ AlreadyOptimal = ($fixes.Count -eq 0); Before = $fixes; Reason = if ($fixes.Count -gt 0) { "Repair RSS/Checksum offload on $($fixes.Count) PCIe NIC(s)" } else { 'NIC RSS & IPv4 checksum offloads healthy' } }
+        }
+        Apply = {
+            param($Env, $Before)
+            foreach ($f in @($Before)) {
+                if ($f.TcpBad) { Enable-NetAdapterChecksumOffload -Name $f.Name -TcpIPv4 -NoRestart -ErrorAction SilentlyContinue | Out-Null }
+                if ($f.UdpBad) { Enable-NetAdapterChecksumOffload -Name $f.Name -UdpIPv4 -NoRestart -ErrorAction SilentlyContinue | Out-Null }
+                if ($f.RssBad) { Enable-NetAdapterRss -Name $f.Name -NoRestart -ErrorAction SilentlyContinue | Out-Null }
+                Restart-NetAdapter -Name $f.Name -ErrorAction SilentlyContinue
+                for ($w = 0; $w -lt 12; $w++) {
+                    Start-Sleep -Milliseconds 500
+                    $cur = Get-NetAdapter -Name $f.Name -ErrorAction SilentlyContinue
+                    if ($cur -and $cur.Status -eq 'Up') { break }
+                }
+            }
+        }
+        Verify = {
+            param($Env)
+            $nics = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and $_.PnPDeviceID -match '^PCI\\VEN_' })
+            foreach ($n in $nics) {
+                $rss = Get-NetAdapterRss -Name $n.Name -ErrorAction SilentlyContinue
+                if ($null -ne $rss -and (-not [bool]$rss.Enabled)) { return $false }
+            }
+            return $true
+        }
+        Revert = {
+            param($Env, $Before)
+            foreach ($f in @($Before)) {
+                if ($f.RssBad) { Disable-NetAdapterRss -Name $f.Name -NoRestart -ErrorAction SilentlyContinue | Out-Null }
+                if ($f.TcpBad) { Disable-NetAdapterChecksumOffload -Name $f.Name -TcpIPv4 -NoRestart -ErrorAction SilentlyContinue | Out-Null }
+                if ($f.UdpBad) { Disable-NetAdapterChecksumOffload -Name $f.Name -UdpIPv4 -NoRestart -ErrorAction SilentlyContinue | Out-Null }
+                Restart-NetAdapter -Name $f.Name -ErrorAction SilentlyContinue
+            }
+        }
+    })
+
+    # PRV-22: Disable WinGet CLI telemetry via interactive-user settings.json (JSONC-safe)
+    $tweaks.Add(@{
+        Id = 'PRV-22'; Name = 'Disable WinGet CLI Telemetry (settings.json)'; Category = 'Privacy & AI'; Tier = 'Tier1'; Kind = 'Custom'; Criticality = 'Standard'
+        Predicate = {
+            param($Env)
+            if (-not (Get-Command 'winget.exe' -ErrorAction SilentlyContinue)) { return @{ Eligible = $false; Reason = 'WinGet not installed' } }
+            return @{ Eligible = $true; Reason = 'OK' }
+        }
+        Detect = {
+            param($Env)
+            $userProfile = $env:USERPROFILE
+            if ($Env.InteractiveSid) {
+                $ps = Get-WinOptRegSnapshot -Path "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$($Env.InteractiveSid)" -Name 'ProfileImagePath'
+                if ($ps.Existed -and $ps.Value) { $userProfile = [Environment]::ExpandEnvironmentVariables([string]$ps.Value) }
+            }
+            $dir = Join-Path $userProfile 'AppData\Local\Packages\Microsoft.DesktopAppInstaller_8wekyb3d8bbwe\LocalState'
+            if (-not (Test-Path -LiteralPath $dir)) { return @{ AlreadyOptimal = $true; Before = $null; Reason = 'WinGet LocalState directory absent' } }
+            $path = Join-Path $dir 'settings.json'
+            $existed = Test-Path -LiteralPath $path
+            $raw = if ($existed) { [System.IO.File]::ReadAllText($path, [System.Text.UTF8Encoding]::new($false)) } else { '' }
+            $opt = $false
+            if ($existed) {
+                try {
+                    $obj = ConvertFrom-WinOptJsonC -RawText $raw
+                    if ($null -ne $obj -and $obj.PSObject.Properties['telemetry'] -and $null -ne $obj.telemetry -and $obj.telemetry.PSObject.Properties['disable'] -and [bool]$obj.telemetry.disable) {
+                        $opt = $true
+                    }
+                } catch {}
+            }
+            return @{ AlreadyOptimal = $opt; Before = @{ Path = $path; Existed = $existed; Raw = $raw }; Reason = if ($opt) { 'WinGet telemetry already disabled' } else { 'Set telemetry.disable=true in WinGet settings.json' } }
+        }
+        Apply = {
+            param($Env, $Before)
+            $obj = $null
+            if ($Before.Existed -and $Before.Raw) {
+                try { $obj = ConvertFrom-WinOptJsonC -RawText $Before.Raw } catch { $obj = $null }
+            }
+            $map = @{}
+            if ($null -ne $obj) {
+                foreach ($p in $obj.PSObject.Properties) { $map[$p.Name] = $p.Value }
+            }
+            $telMap = @{}
+            if ($map.ContainsKey('telemetry') -and $null -ne $map['telemetry']) {
+                foreach ($tp in $map['telemetry'].PSObject.Properties) { $telMap[$tp.Name] = $tp.Value }
+            }
+            $telMap['disable'] = $true
+            $map['telemetry'] = $telMap
+            $json = $map | ConvertTo-Json -Depth 10
+            [System.IO.File]::WriteAllText($Before.Path, $json, [System.Text.UTF8Encoding]::new($false))
+        }
+        Verify = {
+            param($Env)
+            $userProfile = $env:USERPROFILE
+            if ($Env.InteractiveSid) {
+                $ps = Get-WinOptRegSnapshot -Path "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$($Env.InteractiveSid)" -Name 'ProfileImagePath'
+                if ($ps.Existed -and $ps.Value) { $userProfile = [Environment]::ExpandEnvironmentVariables([string]$ps.Value) }
+            }
+            $path = Join-Path $userProfile 'AppData\Local\Packages\Microsoft.DesktopAppInstaller_8wekyb3d8bbwe\LocalState\settings.json'
+            if (-not (Test-Path -LiteralPath $path)) { return $false }
+            try {
+                $obj = ConvertFrom-WinOptJsonC -RawText ([System.IO.File]::ReadAllText($path, [System.Text.UTF8Encoding]::new($false)))
+                return ($null -ne $obj -and $obj.PSObject.Properties['telemetry'] -and $obj.telemetry.PSObject.Properties['disable'] -and [bool]$obj.telemetry.disable)
+            } catch { return $false }
+        }
+        Revert = {
+            param($Env, $Before)
+            if (-not $Before -or -not $Before.Path) { return }
+            if (-not $Before.Existed) {
+                if (Test-Path -LiteralPath $Before.Path) { Remove-Item -LiteralPath $Before.Path -Force -ErrorAction SilentlyContinue }
+            } else {
+                [System.IO.File]::WriteAllText($Before.Path, [string]$Before.Raw, [System.Text.UTF8Encoding]::new($false))
+            }
+        }
+    })
+
+    # SEC-09..11: CIS L1 PrintNightmare, LSA Null-Session/NoLMHash & WinRM Basic Auth Hardening
+    $tweaks.Add((New-WinOptRegTweak -Id 'SEC-09' -Name 'Require Admin for Print Driver Installation (PrintNightmare CIS L1)' -Category 'Security Hygiene' -Predicate $nonEnterprise -Entries @(
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Printers\PointAndPrint'; Name = 'RestrictDriverInstallationToAdministrators'; Type = 'DWord'; Value = 1 }
+    )))
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'SEC-10' -Name 'Block SMB Null-Session Access & Legacy LM Password Hashes (CIS L1)' -Category 'Security Hygiene' -Predicate $nonEnterprise -Entries @(
+        @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters'; Name = 'RestrictNullSessAccess'; Type = 'DWord'; Value = 1 },
+        @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa'; Name = 'NoLMHash'; Type = 'DWord'; Value = 1 }
+    )))
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'SEC-11' -Name 'Block WinRM Cleartext Basic Authentication (CIS L1)' -Category 'Security Hygiene' -Predicate $nonEnterprise -Entries @(
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WinRM\Client'; Name = 'AllowBasic'; Type = 'DWord'; Value = 0 },
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WinRM\Service'; Name = 'AllowBasic'; Type = 'DWord'; Value = 0 }
+    )))
+
+    # EDG-04 & SHL-06: Edge Compose/TabServices & Explorer SMB/NAS Recursive Notify Fix
+    $tweaks.Add((New-WinOptRegTweak -Id 'EDG-04' -Name 'Edge Disable Inline AI Compose & Tab Services Policies' -Category 'Edge Policies' -Entries @(
+        @{ Path = $edgeMan; Name = 'ComposeInlineEnabled'; Type = 'DWord'; Value = 0 },
+        @{ Path = $edgeMan; Name = 'TabServicesEnabled'; Type = 'DWord'; Value = 0 }
+    )))
+
+    $tweaks.Add((New-WinOptRegTweak -Id 'SHL-06' -Name 'Disable Explorer Recursive SMB/NAS Change-Notify Stutters' -Category 'Shell & UX' -Entries @(
+        @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer'; Name = 'NoRemoteRecursiveEvents'; Type = 'DWord'; Value = 1 }
+    )))
+
     return $tweaks.ToArray()
 }
 

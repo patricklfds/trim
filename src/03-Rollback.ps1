@@ -155,6 +155,53 @@ function Restore-WinOptRegSnapshot {
     Set-WinOptRegValue -Path $p -Name $n -Type ([string]$Snap.Type) -Value $Snap.Value
 }
 
+function Remove-WinOptEmptyRegKeyTree {
+    param([string[]]$Paths)
+    foreach ($p in @($Paths)) {
+        if ($p -and (Test-Path $p)) {
+            $item = Get-Item -Path $p -ErrorAction SilentlyContinue
+            if ($item -and $item.ValueCount -eq 0 -and $item.SubKeyCount -eq 0) {
+                Remove-Item -Path $p -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+}
+
+function ConvertFrom-WinOptJsonC {
+    param([string]$RawText)
+    if ([string]::IsNullOrWhiteSpace($RawText)) { return $null }
+    # String-aware JSONC comment & trailing-comma stripper for PS 5.1 ConvertFrom-Json
+    $sb = [System.Text.StringBuilder]::new($RawText.Length)
+    $inStr = $false; $esc = $false; $i = 0; $len = $RawText.Length
+    while ($i -lt $len) {
+        $ch = $RawText[$i]
+        if ($inStr) {
+            [void]$sb.Append($ch)
+            if ($esc) { $esc = $false }
+            elseif ($ch -eq '\') { $esc = $true }
+            elseif ($ch -eq '"') { $inStr = $false }
+            $i++; continue
+        }
+        if ($ch -eq '"') { $inStr = $true; [void]$sb.Append($ch); $i++; continue }
+        if ($ch -eq '/' -and ($i + 1) -lt $len) {
+            $nx = $RawText[$i + 1]
+            if ($nx -eq '/') {
+                $i += 2
+                while ($i -lt $len -and $RawText[$i] -ne "`n") { $i++ }
+                continue
+            } elseif ($nx -eq '*') {
+                $i += 2
+                while (($i + 1) -lt $len -and -not ($RawText[$i] -eq '*' -and $RawText[$i + 1] -eq '/')) { $i++ }
+                $i += 2; continue
+            }
+        }
+        [void]$sb.Append($ch); $i++
+    }
+    $clean = [regex]::Replace($sb.ToString(), ',\s*([}\]])', '$1')
+    if ([string]::IsNullOrWhiteSpace($clean)) { return $null }
+    return ($clean | ConvertFrom-Json)
+}
+
 function Test-WinOptRegEqual {
     param([object]$Snap, [string]$Type, [object]$Expected)
     if (-not $Snap.Existed) { return $false }
@@ -366,7 +413,7 @@ function Invoke-WinOptDriftCheck {
         if ($ignored -contains $id) { continue }
         if (-not $tweakById.ContainsKey($id)) { continue }
         $t = $tweakById[$id]
-        if ($t.Id -in @('MNT-01','MNT-03','OPT-35')) { $intact++; continue } # transient cleanups
+        if ($t.Id -in @('MNT-01','MNT-03','MNT-04','OPT-35')) { $intact++; continue } # transient cleanups
         $r = Invoke-WinOptTweak -Tweak $t -Env $Env -IsDryRun:$true
         if ($r.Status -eq 'WOULD_APPLY') {
             $drifted.Add($r)
